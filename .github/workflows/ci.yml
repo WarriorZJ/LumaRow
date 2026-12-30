@@ -1,0 +1,16 @@
+name: LumaRow checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test widgets
+        run: ./scripts/test-widgets.sh
+      - name: Build and check the application
+        run: ./scripts/build.sh
