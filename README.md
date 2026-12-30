@@ -18,7 +18,7 @@
 2. 从「应用程序」启动 LumaRow，点击菜单栏的 L 形图标直接打开设置。右键点按可隐藏或显示 Dock、打开设置或退出。
 3. 需要恢复最小化窗口时，在「通用 → 系统」点击「检查切换权限」。只使用音乐、歌词或额度时，无需为此授权。
 
-本地构建默认使用临时签名，未经过 Apple 公证。只运行来源可信的安装包。首次启动会在本机读取旧版 DockBar 的布局、音乐和额度偏好。新版本使用独立的应用标识 `io.lumarow.mac`，不会覆盖旧版应用。
+本地构建默认使用临时签名，未经过 Apple 公证。只运行来源可信的安装包。
 
 ### 窗口切换权限
 
@@ -63,7 +63,3 @@ open build/LumaRow.app
 ```
 
 应用和安装包输出到 `build/`。项目使用部分 macOS 私有接口，系统更新后相关功能可能受影响。
-
-## 项目来源
-
-基于 [yanghuanrong/DockBar](https://github.com/yanghuanrong/DockBar) 开发。媒体适配组件来自 [ungive/mediaremote-adapter](https://github.com/ungive/mediaremote-adapter)。上游版本未附主项目的开源许可证，公开分发前请确认授权。详见 [来源和第三方许可](NOTICE.md)。
