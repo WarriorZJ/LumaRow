@@ -1,5 +1,32 @@
 import AppKit
 
+/// 只比较前台普通窗口和显示器的边界，同时覆盖系统全屏和无边框游戏。
+enum FullScreenPlayback {
+    static func coversScreen(_ window: CGRect, screen: CGRect) -> Bool {
+        !screen.isEmpty && abs(window.minX - screen.minX) <= 2 && abs(window.minY - screen.minY) <= 2
+            && abs(window.maxX - screen.maxX) <= 2 && abs(window.maxY - screen.maxY) <= 2
+    }
+
+    static func isActive() -> Bool {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]] else { return false }
+        let screens = NSScreen.screens.compactMap {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map { CGDisplayBounds($0.uint32Value) }
+        }
+        return windows.contains { info in
+            guard info[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  info[kCGWindowLayer as String] as? Int == 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = bounds["X"], let y = bounds["Y"], let w = bounds["Width"], let h = bounds["Height"]
+            else { return false }
+            let rect = CGRect(x: x, y: y, width: w, height: h)
+            return screens.contains { coversScreen(rect, screen: $0) }
+        }
+    }
+}
+
 /// Touch Bar Dock。
 /// 点击用 NSButton（Touch Bar 触摸最稳）；激活对齐 Pock 的 launch/activate。
 final class LumaRowController: NSObject, NSTouchBarDelegate {
@@ -82,6 +109,9 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
     private var isPollingBadges = false
     private var isStarted = false
     private var usingSystemControls = false
+    private var screenAwake = true
+    private var sessionActive = true
+    private var fullScreen = false
     private var lastInteractionAt = Date.distantPast
     private var lastBadgeFingerprint = ""
     private var launchingKeys = Set<String>()
@@ -91,10 +121,24 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
     private var actionTile: DockTile?
     private var actionWindows: [DockAppMenu.WindowItem] = []
     var onQuotaTap: (() -> Void)?
+    private lazy var musicWidget = NowPlayingWidget(playbackLight: PlaybackLight())
     private lazy var widgetHost: WidgetHost = {
+        musicWidget.onWidthFrame = { [weak self] in
+            guard let self, self.isStarted, self.mode == .dock, !self.usingSystemControls else { return }
+            let width = self.visibleViewportWidth()
+            self.dockViewport.fixedWidth = width
+            self.dockViewport.setFrameSize(self.dockViewport.intrinsicContentSize)
+            self.dockViewport.invalidateIntrinsicContentSize()
+            self.syncDockScrollFrame()
+        }
+        musicWidget.onWidthChanged = { [weak self] in
+            guard let self, self.isStarted, Settings.enabled, self.mode == .dock, !self.usingSystemControls else { return }
+            // 歌词异步返回时仅重排宽度，不打断二级操作条或系统触控栏。
+            self.presentNow(reason: "lyrics-width")
+        }
         let host = WidgetHost(widgets: [
             QuotaBoardWidget { [weak self] in self?.onQuotaTap?() },
-            NowPlayingWidget(playbackLight: PlaybackLight())
+            musicWidget
         ])
         host.onStripNeedsUpdate = { [weak self] in
             guard let self, self.isStarted, Settings.enabled, self.mode == .dock else { return }
@@ -160,6 +204,23 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
     func reloadWidgets() {
         guard isStarted else { return }
         widgetHost.reloadSettings()
+    }
+
+    func refreshMusicPresentation(checkFullScreen: Bool = true) {
+        let visible = isStarted && screenAwake && sessionActive && mode == .dock && !usingSystemControls
+            && touchBar.isVisible && Settings.enabled && Settings.showNowPlaying
+        if visible && checkFullScreen {
+            fullScreen = Settings.gamePowerSaving && FullScreenPlayback.isActive()
+        }
+        musicWidget.setPresentation(visible: visible, fullScreen: fullScreen)
+    }
+
+    func applyLyricSettings() {
+        guard isStarted else { return }
+        let before = musicWidget.effectiveWidth
+        musicWidget.applyLayout()
+        if musicWidget.effectiveWidth != before && mode == .dock { presentNow(reason: "lyrics-settings") }
+        refreshMusicPresentation()
     }
 
     /// 注册的 widget key（供设置面板构建排序 UI）。
@@ -251,9 +312,7 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
 
     func debugProbeWidgets() {
         let ids = (mode == .dock ? dockIdentifiers() : [actionsID]).map(\.rawValue)
-        if let music = widgetHost.widgets.compactMap({ $0 as? NowPlayingWidget }).first {
-            DebugLog.write(music.lyricDiagnostics)
-        }
+        DebugLog.write(musicWidget.lyricDiagnostics)
         DebugLog.write("debugWidgets mode=\(mode == .actions ? "actions" : "dock") ids=\(ids) host=\(widgetHost.debugSnapshot())")
     }
 
@@ -325,6 +384,7 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
         // 0 = 右侧保留系统 Control Strip（音量等）；1 = Dock 占满
         let placement: Int64 = Settings.showControlStrip ? 0 : 1
         TouchBarBridge.present(touchBar, trayIdentifier: trayID, placement: placement)
+        refreshMusicPresentation()
         // present 后系统可能再次把 frame 清 0，立刻补回
         restoreDockViewportFrames()
         if mode == .actions {
@@ -360,6 +420,7 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
     }
 
     private func verifyItemsIntegrity(reason: String) {
+        refreshMusicPresentation(checkFullScreen: false)
         guard isStarted, !usingSystemControls, TouchBarBridge.isAvailable, Settings.enabled,
               mode == .dock, touchBar.isVisible else { return }
 
@@ -413,7 +474,7 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
         let before = Settings.touchBarContentWidth
         Settings.updateMeasuredContentWidth(Int(measured.rounded()))
         let after = Settings.touchBarContentWidth
-        let targetDock = CGFloat(Settings.dockViewportWidth)
+        let targetDock = visibleViewportWidth()
         let targetActions = CGFloat(Settings.actionsViewportWidth)
         let activeMatches = mode == .actions
             ? abs(actionsViewport.fixedWidth - targetActions) < 2
@@ -454,6 +515,7 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
 
     private func dismiss() {
         TouchBarBridge.dismiss(touchBar)
+        musicWidget.setPresentation(visible: false, fullScreen: false)
     }
 
     @objc private func trayPressed() {
@@ -482,6 +544,7 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
 
     private func recoverPresentationIfNeeded(reason: String) {
         guard isStarted, Settings.enabled, TouchBarBridge.isAvailable, !yieldToSystemIfNeeded() else { return }
+        refreshMusicPresentation()
         if usingSystemControls {
             presentDock(forceDismiss: false)
         } else if !touchBar.isVisible || (mode == .dock && (dockViewport.window == nil || dockViewport.bounds.width <= 1)) {
@@ -537,9 +600,9 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
         }
     }
 
-    /// Dock 可视宽度由设置直接给出（不再用「可见数量 × 图标宽」）。
+    /// 按音乐组件实际占用的宽度分配剩余空间。
     private func visibleViewportWidth() -> CGFloat {
-        CGFloat(Settings.dockViewportWidth)
+        CGFloat(Settings.dockViewportWidth(musicWidth: musicWidget.effectiveWidth))
     }
 
     /// 长按二级操作条独占自定义区，不扣除小部件宽度。
@@ -1156,6 +1219,14 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
         observers.append(workspace.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             self?.scheduleRefresh(forceRebuild: false, debounce: 0.05)
         })
+        observers.append(workspace.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            // 同一应用进出全屏不一定触发激活通知，等系统完成切换后重新测量。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.mode == .dock else { return }
+                self.recoverPresentationIfNeeded(reason: "space-change")
+                self.reconcileWidthToMeasuredAppRegion(reason: "space-change")
+            }
+        })
         observers.append(workspace.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             self?.scheduleRefresh(forceRebuild: false, debounce: 0.2)
         })
@@ -1166,10 +1237,20 @@ final class LumaRowController: NSObject, NSTouchBarDelegate {
             self?.recover()
         })
         observers.append(workspace.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.screenAwake = true
             self?.recover()
         })
         observers.append(workspace.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sessionActive = true
             self?.recover()
+        })
+        observers.append(workspace.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.screenAwake = false
+            self?.refreshMusicPresentation()
+        })
+        observers.append(workspace.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sessionActive = false
+            self?.refreshMusicPresentation()
         })
 
         let dockDist = DistributedNotificationCenter.default()

@@ -2,8 +2,14 @@ import Foundation
 import CoreFoundation
 
 /// LRC 文件中的时间以秒表示，正 offset 使歌词提前出现。
-struct TimedLyrics {
-    struct Line {
+struct TimedLyrics: Codable {
+    enum Source: String, Codable {
+        case local = "本地 LRC"
+        case lrclib = "LRCLIB"
+        case netease = "网易云音乐"
+    }
+    var source: Source?
+    struct Line: Codable {
         var start: TimeInterval
         var text: String
     }
@@ -51,7 +57,7 @@ struct TimedLyrics {
     }
 
     /// 二分定位支持向前、向后拖动进度，以及播放中途载入歌词。
-    func position(at elapsed: TimeInterval) -> (text: String?, next: TimeInterval?) {
+    func position(at elapsed: TimeInterval) -> (text: String?, start: TimeInterval?, next: TimeInterval?) {
         var low = 0
         var high = lines.count
         while low < high {
@@ -59,7 +65,8 @@ struct TimedLyrics {
             if lines[mid].start <= elapsed { low = mid + 1 } else { high = mid }
         }
         let text = low > 0 ? lines[low - 1].text : ""
-        return (text.isEmpty ? nil : text, low < lines.count ? lines[low].start : nil)
+        return (text.isEmpty ? nil : text, low > 0 ? lines[low - 1].start : nil,
+                low < lines.count ? lines[low].start : nil)
     }
 }
 
@@ -187,6 +194,40 @@ struct LyricsSource: Codable, Equatable {
         guard let text = String(data: data, encoding: utf16 ? .utf16 : .utf8) ?? String(data: data, encoding: gb)
         else { return nil }
         let lyrics = TimedLyrics(text)
-        return lyrics.lines.isEmpty ? nil : lyrics
+        return lyrics.lines.contains(where: { !$0.text.isEmpty }) ? lyrics : nil
+    }
+}
+
+/// 以播放器新上报的句子校准当前这首歌的同步时间。正值表示实际开唱较晚。
+struct LyricCalibration {
+    private var samples: [(start: Double, delay: Double)] = []
+    private(set) var delay: TimeInterval = 0
+
+    private static func normalized(_ text: String) -> String {
+        let simplified = text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? text
+        return simplified.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    @discardableResult
+    mutating func observe(_ live: String, at position: TimeInterval, in lyrics: TimedLyrics) -> TimeInterval? {
+        let text = Self.normalized(live)
+        guard text.count >= 3 else { return nil }
+        // 只比较附近的句子，跳过重复副歌、无法辨认的短句和偏差过大的版本。
+        let candidates = lyrics.lines.filter { line in
+            abs(line.start - position) <= 4 && line.text.components(separatedBy: " / ").contains {
+                Self.normalized($0) == text
+            }
+        }
+        guard candidates.count == 1, let start = candidates.first?.start else { return nil }
+        guard !samples.contains(where: { $0.start == start }) else { return start }
+        let delta = position - start
+        samples.append((start, delta))
+        if samples.count > 5 { samples.removeFirst() }
+        // 至少两行互相印证。取一致样本的中位数，避免一次延迟推送把整首歌带偏。
+        let agreed = samples.map(\.delay).filter { abs($0 - delta) <= 0.4 }.sorted()
+        guard agreed.count >= 2, agreed.count * 2 > samples.count else { return start }
+        let median = (agreed[(agreed.count - 1) / 2] + agreed[agreed.count / 2]) / 2
+        if abs(median - delay) >= 0.10 { delay = median }
+        return start
     }
 }

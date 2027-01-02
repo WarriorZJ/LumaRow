@@ -8,20 +8,35 @@ enum WidgetChecks {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         Settings.registerDefaults()
+        for key in [SettingsKey.compactMusicWidth, SettingsKey.animateLyrics, SettingsKey.autoCalibrateLyrics,
+                    SettingsKey.gamePowerSaving, SettingsKey.lyricOffsetSteps] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        precondition(Settings.compactMusicWidth == 200 && Settings.animateLyrics && Settings.autoCalibrateLyrics
+                     && Settings.gamePowerSaving && Settings.lyricOffsetSteps == 0)
         checkMenuBarVisibility()
+        UserDefaults.standard.removeObject(forKey: SettingsKey.adaptiveLyricsWidth)
+        precondition(Settings.adaptiveLyricsWidth)
         Settings.showLyrics = false
         Settings.neteaseLyrics = false
         Settings.showQuotaWidgets = true
         Settings.showNowPlaying = true
         Settings.updateMeasuredContentWidth(685)
         Settings.quotaWidgetWidth = 220
+        checkMotionAndTiming()
+        try checkLyricsPanel()
         checkBrowserPolicy()
         checkPlaybackEvents()
         checkPlaybackLight()
         checkPlayer()
         checkAutomaticLyrics()
+        checkPlayerLyrics()
+        checkLyricHandoff()
+        try checkTitleMemory()
+        try checkLyricsPersistence()
+        checkCalibration()
         checkResize()
-        print("PASS: Dock and menu bar visibility, browser Touch Bar policy, playback light, quota cache, Kugou metadata, lyrics, progress, artwork colors, buttons and layout")
+        print("PASS: Dock and menu bar visibility, browser Touch Bar policy, playback light, quota cache, Kugou metadata, lyrics, title memory, disk cache, retries, calibration, progress, artwork colors, buttons, settings panel, adaptive width animation, interludes, lyric offset and full-screen power saving")
     }
 
     static func checkMenuBarVisibility() {
@@ -109,6 +124,8 @@ enum WidgetChecks {
         precondition(source.load(for: .init(title: "不匹配", artist: "")) == nil)
         let bound = LyricsSource(url: file, boundSong: "测试者-另一个标题")
         precondition(bound.load(for: .init(title: "另一个标题", artist: "测试者")) != nil)
+        try "[00:00]\n[00:04] ".write(to: file, atomically: true, encoding: .utf8)
+        precondition(source.load(for: song) == nil)
         let base = Date(timeIntervalSince1970: 1_800_000_000)
         var track = NowPlayingStore.Track()
         track.elapsedTime = 2
@@ -208,6 +225,11 @@ enum WidgetChecks {
         light.update(track)
         precondition(panel.step == 4 && !light.active)
         track.hasProgress = false
+        track.title = ""
+        track.playerLyric = "播放标记"
+        light.update(track)
+        precondition(light.active)
+        light.stop()
         let store = NowPlayingStore()
         Settings.showNowPlaying = false
         let widget = NowPlayingWidget(store: store, playbackLight: light, send: { _ in })
@@ -285,6 +307,127 @@ enum WidgetChecks {
             precondition(commits == [220])
         }
     }
+
+    static func checkPlayerLyrics() {
+        let store = NowPlayingStore()
+        Settings.showNowPlaying = false
+        Settings.showLyrics = true
+        let player = NowPlayingWidget(store: store, lookup: LyricsLookup(local: { _ in TimedLyrics("[00:01]本地标记") }), send: { _ in })
+        player.start()
+        Settings.showNowPlaying = true
+        Settings.nowPlayingWidgetWidth = 340
+        defer {
+            Settings.showLyrics = false
+            player.stop()
+        }
+        store.consume(line: #"{"payload":{"bundleIdentifier":"com.kugou.kgyouth","contentItemIdentifier":"A","title":"测试者 - 示例","duration":180,"elapsedTime":50}}"#)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        precondition(player.displayedLyric == "本地标记")
+        for line in ["第一句", "第二句"] {
+            store.consume(line: #"{"diff":true,"payload":{"title":"\#(line)"}}"#)
+            precondition(store.track?.elapsedTime == 50 && store.lyricsStatus == .player)
+            precondition(player.displayedText == "示例" && player.displayedArtist == "测试者")
+            precondition(player.displayedLyric == line && player.lyricArea.minX > player.songArea.maxX)
+            precondition(player.effectiveWidth == 340)
+        }
+        store.consume(line: #"{"diff":true,"payload":{"elapsedTime":0}}"#)
+        precondition(player.displayedText == "示例" && player.displayedLyric == "♪")
+        store.consume(line: #"{"diff":true,"payload":{"elapsedTime":50}}"#)
+        store.consume(line: #"{"diff":true,"payload":{"title":"测试者 - 示例"}}"#)
+        precondition(player.displayedLyric == "本地标记" && store.track?.elapsedTime == 50)
+        store.consume(line: #"{"diff":true,"payload":{"title":"下一首","contentItemIdentifier":"B"}}"#)
+        precondition(player.displayedText == "下一首" && player.displayedLyric.isEmpty)
+        precondition(store.lyricsStatus == .noProgress && player.effectiveWidth == 340)
+        store.consume(line: #"{"diff":true,"payload":{"title":"第三首","duration":200,"elapsedTime":0}}"#)
+        precondition(player.displayedText == "第三首" && player.displayedLyric.isEmpty)
+        store.consume(line: #"{"payload":{"bundleIdentifier":"com.kugou.kgyouth","title":"测试者 - 示例","duration":180,"elapsedTime":50,"playing":true}}"#)
+        store.consume(line: #"{"diff":true,"payload":{"title":"第三句"}}"#)
+        precondition(player.displayedText == "示例" && player.displayedLyric == "第三句")
+        store.consume(line: #"{"diff":true,"payload":{"playing":false}}"#)
+        precondition(player.displayedText == "示例" && player.displayedLyric == "第三句")
+        store.consume(line: #"{"diff":true,"payload":{"title":"测试者 - 新歌"}}"#)
+        precondition(player.displayedText == "新歌" && player.displayedLyric.isEmpty)
+
+        // 全屏实测每句都是完整事件，连曲目标识也在变化。
+        func fullEvent(_ title: String, _ id: Int, _ elapsed: Double, album: String = "专辑") {
+            store.consume(line: #"{"payload":{"bundleIdentifier":"com.kugou.kgyouth","title":"\#(title)","artist":"测试者","album":"\#(album)","contentItemIdentifier":"ID-\#(id)","duration":235.75,"elapsedTime":\#(elapsed),"playing":true}}"#)
+        }
+        fullEvent("示例 - 测试者", 1, 1)
+        let song = store.track!.song
+        var changes = 0
+        player.onWidthChanged = { changes += 1 }
+        // 切歌先报歌手和歌名，再补进度，整个过程不能改变音乐区宽度。
+        store.consume(line: #"{"payload":{"bundleIdentifier":"com.kugou.kgyouth","title":"测试者 - 过渡曲目","playing":true}}"#)
+        precondition(store.lyricsStatus == .noProgress && player.effectiveWidth == 340)
+        fullEvent("示例 - 测试者", 1, 1)
+        precondition(store.lyricsStatus == .searching && player.effectiveWidth == 340)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        precondition(store.lyricsStatus == .synced && changes == 0)
+        for id in 2...12 {
+            let line = "测试句 - 第\(id)行"
+            fullEvent(line, id, Double(id))
+            precondition(store.lyricsStatus == .player && store.track?.song == song)
+            precondition(player.displayedText == "示例" && player.displayedArtist == "测试者")
+            precondition(player.displayedLyric == line && player.lyricArea.minX > player.songArea.maxX)
+        }
+        precondition(changes == 0 && player.effectiveWidth == 340)
+        fullEvent("另一首 - 测试者", 13, 0)
+        precondition(player.displayedText == "另一首" && player.displayedLyric.isEmpty)
+        fullEvent("不同歌曲", 14, 35, album: "新专辑")
+        precondition(player.displayedText == "不同歌曲" && player.displayedLyric.isEmpty)
+        store.consume(line: #"{"payload":null}"#)
+        fullEvent("中途收到的第一句", 15, 46)
+        precondition(player.displayedText == "正在播放" && player.displayedLyric == "中途收到的第一句")
+        precondition(store.track?.song.title.isEmpty == true && player.songArea.width >= 44)
+        fullEvent("中途收到的第二句", 16, 50)
+        fullEvent("中途收到的第三句", 17, 53)
+        precondition(player.displayedText == "正在播放" && player.displayedArtist == "测试者")
+        precondition(player.displayedLyric == "中途收到的第三句" && player.lyricArea.minX > player.songArea.maxX)
+        fullEvent("实际歌名 - 测试者", 18, 55)
+        precondition(player.displayedText == "实际歌名" && player.displayedLyric.isEmpty)
+        store.consume(line: #"{"payload":{"bundleIdentifier":"com.kugou.kgyouth","title":"测试者 - 桌面曲目","duration":235.75,"elapsedTime":62,"playing":true,"contentItemIdentifier":"desktop"}}"#)
+        fullEvent("切进游戏后的首句", 19, 63)
+        precondition(player.displayedText == "桌面曲目" && player.displayedLyric == "切进游戏后的首句")
+    }
+
+    static func checkLyricHandoff() {
+        Settings.showNowPlaying = false
+        Settings.showLyrics = true
+        let store = NowPlayingStore()
+        let lookup = LyricsLookup(local: { _ in TimedLyrics("[00:00]标记一\n[00:00.45]标记二\n[00:01.1]标记三\n[00:02]标记四") })
+        let player = NowPlayingWidget(store: store, lookup: lookup, send: { _ in })
+        player.start()
+        Settings.showNowPlaying = true
+        Settings.nowPlayingWidgetWidth = 340
+        defer { Settings.showLyrics = false; player.stop() }
+        var track = NowPlayingStore.Track(title: "示例", artist: "测试者", playing: true, duration: 10,
+                                          timestamp: Date(), playerLyric: "全屏标记")
+        func wait(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+        func update() { store.onTrackChanged?(track) }
+        update()
+        wait(0.15)
+        precondition(player.displayedLyric == "全屏标记" && store.lyricsStatus == .player)
+        // 切出后完全没有媒体事件，仍要按同步歌词时间轴连续换行。
+        wait(0.55)
+        precondition(player.displayedLyric == "标记二" && store.lyricsStatus == .synced)
+        player.applyLayout()
+        update()
+        wait(0.6)
+        precondition(player.displayedLyric == "标记三" && player.effectiveWidth == 340)
+        track.playerLyric = "返回全屏"
+        update()
+        precondition(player.displayedLyric == "返回全屏" && store.lyricsStatus == .player)
+        track.playing = false
+        track.elapsedTime = 1.95
+        update()
+        wait(0.15)
+        precondition(player.displayedLyric == "返回全屏")
+        track.playing = true
+        track.timestamp = Date()
+        update()
+        wait(0.18)
+        precondition(player.displayedLyric == "标记四" && player.lyricArea.minX > player.songArea.maxX)
+    }
 }
 
 // 用本机响应测试线上匹配流程。不会向外部服务发送任何歌曲信息。
@@ -304,9 +447,17 @@ private final class LyricsStub: URLProtocol {
         let url = request.url!
         Self.lock.lock()
         Self.requests.append(url)
+        let firstRequest = Self.requests.filter { $0 == url }.count == 1
         Self.lock.unlock()
-        var samples = #"[{"trackName":"样例+一","artistName":"测试者","duration":20,"syncedLyrics":"[00:00]同歌名但时长不同"},{"trackName":"样例+一","artistName":"测试者","duration":200,"syncedLyrics":"[00:00]标记一\n[00:01]标记二\n[00:10]标记三\n[00:20]这句测试文字完整显示"}]"#
-        if url.path == "/api/search/get/web" {
+        if url.query?.contains("Offline") == true ||
+            (url.host == "lrclib.net" && url.query?.contains("RecoverOnce") == true && firstRequest) {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        var samples = #"[{"trackName":"样例+一","artistName":"测试者","duration":20,"syncedLyrics":"[00:00]同歌名但时长不同"},{"trackName":"样例+一","artistName":"测试者","duration":200,"syncedLyrics":"[00:00]标记一\n[00:01]标记二\n[00:10]标记三\n[00:20]这句测试文字完整显示\n[00:40]"}]"#
+        if url.host == "lrclib.net", url.query?.contains("RecoverOnce") == true {
+            samples = #"[{"trackName":"RecoverOnce","artistName":"Test","duration":200,"syncedLyrics":"[00:00]恢复标记\n[00:05]第二个标记"}]"#
+        } else if url.path == "/api/search/get/web" {
             samples = #"{"code":200,"result":{"songs":[{"id":42,"name":"Sample","duration":200000,"artists":[{"name":"Test"}]}]}}"#
         } else if url.path == "/api/song/lyric" {
             samples = #"{"code":200,"lrc":{"lyric":"[00:00.00]备用标记"}}"#
@@ -325,7 +476,7 @@ private extension WidgetChecks {
     static func checkAutomaticLyrics() {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [LyricsStub.self]
-        let lookup = LyricsLookup(session: URLSession(configuration: config), local: { _ in nil })
+        let lookup = LyricsLookup(session: URLSession(configuration: config), retryDelays: [], local: { _ in nil })
         let store = NowPlayingStore()
         Settings.showNowPlaying = false   // 不启动真实的媒体进程
         Settings.showLyrics = false
@@ -393,6 +544,7 @@ private extension WidgetChecks {
             player.applyLayout()
             precondition(player.lyricSize >= size && player.lyricSize <= 14)
             precondition(player.lyricArea.width >= available && player.lyricArea.height == 30)
+            precondition(player.lyricArea.minX >= player.songArea.maxX + 8)
             precondition(player.lyricArea.maxX == CGFloat(width - 84))
             let view = player.contentView!
             precondition(player.progressArea == view.bounds)
@@ -418,9 +570,24 @@ private extension WidgetChecks {
         Settings.nowPlayingWidgetWidth = 243
         player.applyLayout()
         precondition(player.isLyricScrolling)
+        let viewport = player.contentView!
+        for width: CGFloat in [188, 340, 0] {
+            viewport.removeFromSuperview()
+            viewport.setFrameSize(NSSize(width: width, height: 30))
+            window.contentView!.addSubview(viewport)
+            viewport.needsLayout = true
+            viewport.layoutSubtreeIfNeeded()
+            precondition(player.lyricArea.minX > player.songArea.maxX)
+            precondition(player.lyricArea.maxX == (width == 0 ? 243 : width) - 84)
+            precondition(player.progressArea == viewport.bounds)
+            precondition(player.isLyricScrolling == (width != 340))
+        }
         track.playing = false
         show()
         precondition(!player.isLyricScrolling && !player.progressAnimating)
+        track.elapsedTime = 45
+        show()
+        precondition(player.displayedLyric == "♪" && player.effectiveWidth == 243 && !player.lyricArea.isEmpty)
         track.elapsedTime = 0
         show()
         precondition(player.displayedLyric == "标记一" && player.lyricSize == 14)
@@ -436,6 +603,7 @@ private extension WidgetChecks {
         show()
         precondition(store.lyricsStatus == .noProgress && player.displayedLyric.isEmpty)
         precondition(!player.progressAnimating && player.lyricArea.isEmpty)
+        precondition(player.effectiveWidth == 243)
         precondition(player.songArea.maxX == player.progressArea.width - 84 - 3)
         track.playing = false
         Settings.showLyrics = false
@@ -443,18 +611,120 @@ private extension WidgetChecks {
         precondition(store.lyricsStatus == .waiting && player.displayedText == "样例+一 · 测试者")
         Settings.showLyrics = true
         track.hasProgress = true
+        var widths: [Int] = []
+        var frames: [Int] = []
+        player.onWidthFrame = { [weak player] in
+            if let player { frames.append(player.effectiveWidth) }
+        }
+        player.onWidthChanged = { [weak player] in
+            if let player { widths.append(player.effectiveWidth) }
+        }
         track.title = "Test - Sample"
         track.artist = ""
         show()
-        wait(1.0)
-        precondition(store.lyricsStatus == .missing && player.lyricArea.isEmpty && player.songArea.width > 68)
+        precondition(store.lyricsStatus == .searching && player.effectiveWidth == 243)
+        wait(1.3)
+        precondition(store.lyricsStatus == .missing && player.lyricArea.isEmpty)
+        let compact = player.effectiveWidth
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            precondition(frames.count > 2 && frames == frames.sorted(by: >) && frames.last == 200)
+        }
+        frames.removeAll()
+        precondition(compact == 200 && widths == [compact] && Settings.nowPlayingWidgetWidth == 243)
+        precondition(player.songArea.width == 84)
+        precondition(player.contentView!.frame.width == CGFloat(compact) && player.progressArea.width == CGFloat(compact))
+        precondition(Settings.dockViewportWidth(musicWidth: compact) == Settings.dockViewportWidth + 243 - compact)
+        Settings.nowPlayingWidgetWidth = 188
+        player.applyLayout()
+        precondition(player.effectiveWidth == 188)
+        Settings.nowPlayingWidgetWidth = 243
+        player.applyLayout()
+        show()
+        precondition(widths == [compact])
+        Settings.adaptiveLyricsWidth = false
+        player.applyLayout()
+        precondition(player.effectiveWidth == 243 && player.songArea.width > 68 && player.lyricArea.isEmpty)
+        Settings.adaptiveLyricsWidth = true
+        Settings.compactMusicWidth = 230
+        player.applyLayout()
+        precondition(player.effectiveWidth == 230 && Settings.nowPlayingWidgetWidth == 243)
+        Settings.compactMusicWidth = 200
+        player.applyLayout()
+        precondition(player.effectiveWidth == compact)
+        // 从无歌词切到另一首无歌词，空事件、缺少进度和匹配中均不展开。
+        store.onTrackChanged?(nil)
+        precondition(player.effectiveWidth == compact)
+        track.title = "Other song with a longer title"
+        track.artist = "Test"
+        track.hasProgress = false
+        show()
+        precondition(store.lyricsStatus == .noProgress && player.effectiveWidth == compact)
+        track.hasProgress = true
+        show()
+        precondition(store.lyricsStatus == .searching && player.effectiveWidth == compact)
+        wait(0.7)
+        precondition(store.lyricsStatus == .missing && widths == [compact])
         precondition(!LyricsStub.urls.contains { $0.host == "music.163.com" })
         Settings.neteaseLyrics = true
+        track.title = "Test - Sample"
+        track.artist = ""
         show()
-        wait(1.0)
+        precondition(store.lyricsStatus == .searching && player.effectiveWidth == compact)
+        wait(1.3)
         precondition(player.displayedLyric == "备用标记")
+        precondition(store.lyricSource == "网易云音乐" && store.backupStatus == "使用中")
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            precondition(frames.count > 2 && frames == frames.sorted() && frames.last == 243)
+        }
+        precondition(widths == [compact, 243] && player.lyricArea.minX > player.songArea.maxX)
         precondition(player.displayedText == "Sample" && player.displayedArtist == "Test")
         Settings.neteaseLyrics = false
+        // 在线无匹配时等酷狗的首句，过渡期保持宽度。换歌要取消未完成的收窄。
+        track.bundleIdentifier = "com.kugou.kgyouth"
+        track.album = "测试专辑"
+        track.title = "Player"
+        track.artist = "Test"
+        track.elapsedTime = 18.9
+        show()
+        wait(0.7)
+        precondition(store.lyricsStatus == .missing && player.effectiveWidth == 243)
+        track.playerLyric = "播放器标记"
+        show()
+        wait(1.0)
+        precondition(player.displayedLyric == "播放器标记" && widths == [compact, 243])
+        track.playerLyric = nil
+        show()
+        precondition(player.effectiveWidth == 243)
+        track.title = "Another"
+        show()
+        wait(0.7)
+        precondition(store.lyricsStatus == .missing && player.effectiveWidth == 243)
+        track.bundleIdentifier = "test.second.player"
+        track.album = ""
+        track.title = "样例+一"
+        track.artist = "测试者"
+        show()
+        wait(1.0)
+        precondition(store.lyricsStatus == .synced && widths == [compact, 243])
+        track.bundleIdentifier = "com.kugou.kgyouth"
+        track.album = "测试专辑"
+        track.title = "No lyrics"
+        track.artist = "Test"
+        track.elapsedTime = 19.3
+        show()
+        wait(0.65)
+        precondition(store.lyricsStatus == .missing && player.effectiveWidth == 243)
+        let deadline = Date().addingTimeInterval(1.5)
+        while widths.count < 3 && Date() < deadline { wait(0.03) }
+        precondition(player.effectiveWidth == compact && widths == [compact, 243, compact])
+        track.bundleIdentifier = "test.second.player"
+        track.album = ""
+        track.title = "Offline"
+        track.artist = "Test"
+        show()
+        wait(0.85)
+        precondition(store.lyricsStatus == .unavailable && player.effectiveWidth == compact)
+        precondition(player.displayedLyric.isEmpty && player.lyricArea.isEmpty)
         Settings.showLyrics = false
         player.stop()
         let song = LyricsSource.Song(title: "示例", artist: "", duration: 158)
@@ -463,5 +733,331 @@ private extension WidgetChecks {
         }
         precondition(LyricsLookup.bestMatch(song, in: entries) == nil)
         precondition(!LyricsLookup.canSearch(.init(title: "file:///private/local", artist: "demo")))
+    }
+}
+
+private extension WidgetChecks {
+    static func checkTitleMemory() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory); Settings.showLyrics = false }
+        Settings.showLyrics = true
+        let disk = LyricsCache(directory: directory)
+        func fresh() -> NowPlayingStore { NowPlayingStore(titleMemory: KugouTitleMemory(cache: disk)) }
+        func event(_ store: NowPlayingStore, _ title: String, album: String = "专辑", duration: Double = 197.151) {
+            store.consume(line: #"{"payload":{"bundleIdentifier":"com.kugou.kgyouth","title":"\#(title)","artist":"测试者","album":"\#(album)","contentItemIdentifier":"随机","duration":\#(duration),"elapsedTime":45,"playing":true}}"#)
+        }
+        let original = fresh()
+        event(original, "测试曲名 - 测试者")
+        event(original, "实时标记一")
+        let afterRestart = fresh()
+        event(afterRestart, "实时标记二")
+        precondition(afterRestart.track?.song.title == "测试曲名" && afterRestart.track?.playerLyric == "实时标记二")
+        event(afterRestart, "实时标记三")
+        precondition(afterRestart.track?.song.title == "测试曲名" && afterRestart.track?.playerLyric == "实时标记三")
+        let other = fresh()
+        event(other, "未知标记", album: "新专辑")
+        precondition(other.track?.song.title == "")
+        let alternate = fresh()
+        event(alternate, "未知标记", duration: 197.192)
+        precondition(alternate.track?.song.title == "")
+        event(afterRestart, "冲突曲名 - 测试者")
+        precondition(afterRestart.track?.song.title == "冲突曲名")
+        let ambiguous = fresh()
+        event(ambiguous, "重复标记")
+        precondition(ambiguous.track?.song.title == "" && ambiguous.track?.playerLyric == "重复标记")
+
+        // 现场桌面模式只给组合标题，切到全屏并重启后才有专辑信息。
+        let desktop = fresh()
+        desktop.consume(line: #"{"payload":{"bundleIdentifier":"com.kugou.kgyouth","title":"测试者 - 桌面测试曲","duration":295.385009765625,"elapsedTime":10,"playing":true}}"#)
+        let fullscreen = fresh()
+        event(fullscreen, "全屏标记", duration: 295.385)
+        precondition(fullscreen.track?.song.title == "桌面测试曲" && fullscreen.track?.playerLyric == "全屏标记")
+        event(fullscreen, "桌面测试曲 - 测试者", duration: 295.385)
+        let wrongAlbum = fresh()
+        event(wrongAlbum, "未知标记", album: "新专辑", duration: 295.385)
+        precondition(wrongAlbum.track?.song.title == "")
+    }
+
+    static func checkLyricsPersistence() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [LyricsStub.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let disk = LyricsCache(directory: folder)
+        let song = LyricsSource.Song(title: "RecoverOnce", artist: "Test", duration: 200)
+        let originalCount = LyricsStub.urls.count
+        var done = false
+        Task { @MainActor in
+            let lookup = LyricsLookup(session: session, disk: disk, retryDelays: [.milliseconds(60)], local: { _ in nil })
+            // 主源短暂断网，备用源无匹配。只重试主源，不应缓存成无歌词。
+            let result = try! await lookup.lyrics(for: song, allowNetease: true)
+            precondition(result?.lines.last?.text == "第二个标记")
+            let calls = LyricsStub.urls.dropFirst(originalCount)
+            precondition(calls.map(\.host) == ["lrclib.net", "music.163.com", "lrclib.net"])
+            let restarted = LyricsLookup(session: session, disk: LyricsCache(directory: folder), local: { _ in nil })
+            let hit = try! await restarted.lyrics(for: song)
+            precondition(hit?.position(at: 6).text == "第二个标记" && LyricsStub.urls.count == originalCount + 3)
+            let manual = LyricsLookup(session: session, disk: disk, local: { _ in TimedLyrics("[00:00]手选文件") })
+            let priority = try! await manual.lyrics(for: song)
+            precondition(priority?.lines.first?.text == "手选文件")
+            let version = LyricsSource.Song(title: song.title, artist: "Test", duration: 210)
+            precondition(disk.lyrics(for: version, allowNetease: true) == nil)
+            let file = try! FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first!
+            try! FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: file.path)
+            precondition(disk.lyrics(for: song, allowNetease: true) == nil)
+            try! Data("bad JSON".utf8).write(to: file)
+            precondition(disk.lyrics(for: song, allowNetease: true) == nil)
+            disk.save(result!, for: version, netease: true)
+            precondition(disk.lyrics(for: version, allowNetease: false) == nil)
+            precondition(disk.lyrics(for: version, allowNetease: true)?.lines.count == 2)
+            let beforeOffline = LyricsStub.urls.count
+            let offline = LyricsSource.Song(title: "OfflineRetry", artist: "Test")
+            let disconnected = LyricsLookup(session: session, retryDelays: [.milliseconds(20), .milliseconds(30)], local: { _ in nil })
+            do {
+                _ = try await disconnected.lyrics(for: offline)
+                preconditionFailure("持续断网不能视作无匹配")
+            } catch { precondition(error is URLError && LyricsStub.urls.count == beforeOffline + 3) }
+            let missing = try! await disconnected.lyrics(for: .init(title: "Absent", artist: "Test"))
+            precondition(missing == nil && LyricsStub.urls.count == beforeOffline + 4)
+            done = true
+        }
+        let deadline = Date().addingTimeInterval(6)
+        while !done && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.04)) }
+        precondition(done)
+
+        // 切歌必须取消退避中的重试，等待期间不能收窄。
+        let before = LyricsStub.urls.count
+        Settings.showLyrics = true
+        Settings.showNowPlaying = false
+        let store = NowPlayingStore()
+        let lookup = LyricsLookup(session: session, disk: disk, retryDelays: [.milliseconds(550)], local: { _ in nil })
+        let player = NowPlayingWidget(store: store, lookup: lookup, send: { _ in })
+        player.start()
+        Settings.showNowPlaying = true
+        Settings.nowPlayingWidgetWidth = 340
+        defer { player.stop(); Settings.showLyrics = false }
+        store.onTrackChanged?(.init(title: "OfflineCancel", artist: "Test", duration: 200))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.7))
+        precondition(store.lyricsStatus == .searching && player.effectiveWidth == 340)
+        store.onTrackChanged?(.init(title: "下一首", artist: "测试者", hasProgress: false))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        precondition(store.lyricsStatus == .noProgress && player.effectiveWidth == 340 && LyricsStub.urls.count == before + 1)
+    }
+
+    static func checkCalibration() {
+        let lines = TimedLyrics("[00:10]测试标记甲\n[00:20]测试标记乙 / Test\n[00:20.60]测试标记丙\n[00:31]再次重复\n[00:33]再次重复\n[00:40]测试标记丁")
+        var calibration = LyricCalibration()
+        calibration.observe("測試，標記甲", at: 9, in: lines)
+        calibration.observe("测试标记甲", at: 9, in: lines)
+        calibration.observe("再次重复", at: 32, in: lines)
+        calibration.observe("测试标记丁", at: 46, in: lines)
+        precondition(calibration.delay == 0)
+        calibration.observe("测试标记乙", at: 19.1, in: lines)
+        precondition(abs(calibration.delay + 0.95) < 0.01)
+        calibration.observe("测试标记丁", at: 42, in: lines)
+        precondition(abs(calibration.delay + 0.95) < 0.01)
+
+        Settings.showNowPlaying = false
+        Settings.showLyrics = true
+        let store = NowPlayingStore()
+        let player = NowPlayingWidget(store: store, lookup: LyricsLookup(local: { _ in lines }), send: { _ in })
+        player.start()
+        Settings.showNowPlaying = true
+        defer { Settings.showLyrics = false; player.stop() }
+        var track = NowPlayingStore.Track(title: "示例", artist: "测试者", playing: true,
+                                          bundleIdentifier: "com.kugou.kgyouth", duration: 100)
+        func show(_ elapsed: Double, _ text: String?) {
+            track.elapsedTime = elapsed
+            track.timestamp = Date()
+            track.playerLyric = text
+            store.onTrackChanged?(track)
+        }
+        show(0, nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        // 第二句比两次测量的中值早 50 ms，不应在边界闪回双语行。
+        show(11.3, "测试标记甲")
+        show(21.2, "测试标记乙")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        precondition(player.displayedLyric == "测试标记乙")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        precondition(player.displayedLyric == "测试标记丙" && store.lyricsStatus == .synced)
+        track.title = "另一首"
+        show(20.8, nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        precondition(player.displayedLyric == "测试标记丙")
+    }
+}
+
+private extension WidgetChecks {
+    static func checkLyricsPanel() throws {
+        let dock = LumaRowController()
+        let panel = SettingsPanelController(dock: dock)
+        Settings.showNowPlaying = true
+        Settings.showLyrics = true
+        Settings.nowPlayingWidgetWidth = 340
+        let win = panel.prepareWindow(section: "lyrics")
+        defer { Settings.showLyrics = false; Settings.compactMusicWidth = 200 }
+        let root = win.contentView!
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func layout() {
+            root.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            root.layoutSubtreeIfNeeded()
+        }
+        layout()
+        let tabs = descendants(root).compactMap { $0 as? NSTabView }.first!
+        precondition(tabs.selectedTabViewItem?.identifier as? String == "lyrics")
+        let page = tabs.selectedTabViewItem!.view!
+        let views = descendants(page)
+        let switches = views.compactMap { $0 as? NSSwitch }
+        let slider = views.compactMap { $0 as? NSSlider }.first!
+        let buttons = views.compactMap { $0 as? NSButton }
+        precondition(switches.count == 6 && slider.isEnabled && slider.doubleValue == 200)
+        for size in [win.frame.size, win.minSize] {
+            win.setContentSize(size)
+            layout()
+            if ProcessInfo.processInfo.environment["LUMAROW_PANEL_PREVIEW"] == "1" {
+                let bitmap = root.bitmapImageRepForCachingDisplay(in: root.bounds)!
+                root.cacheDisplay(in: root.bounds, to: bitmap)
+                let data = bitmap.representation(using: .png, properties: [:])!
+                try data.write(to: URL(fileURLWithPath: "build/lyrics-panel-\(Int(size.width)).png"))
+            }
+            for item in views where item is NSControl {
+                let frame = item.convert(item.bounds, to: page)
+                precondition(!frame.isEmpty && page.bounds.insetBy(dx: -1, dy: -1).contains(frame), "\(item) \(frame) outside \(page.bounds)")
+            }
+        }
+        func toggle(_ tag: Int) {
+            let control = switches.first { $0.tag == tag }!
+            control.state = control.state == .on ? .off : .on
+            control.sendAction(control.action, to: control.target)
+        }
+        func click(_ title: String) {
+            let control = buttons.first { $0.title == title }!
+            precondition(control.isEnabled)
+            control.sendAction(control.action, to: control.target)
+        }
+        slider.doubleValue = 214
+        slider.sendAction(slider.action, to: slider.target)
+        precondition(Settings.compactMusicWidth == 214)
+        toggle(14)
+        precondition(!slider.isEnabled)
+        toggle(14)
+        click("+")
+        precondition(Settings.lyricOffsetSteps == 1)
+        click("−")
+        click("−")
+        precondition(Settings.lyricOffsetSteps == -1)
+        click("重置")
+        precondition(Settings.lyricOffsetSteps == 0)
+        for tag in [15, 16, 17] { toggle(tag) }
+        precondition(!Settings.autoCalibrateLyrics && !Settings.animateLyrics && !Settings.gamePowerSaving)
+        for tag in [15, 16, 17] { toggle(tag) }
+        toggle(8)
+        precondition(!slider.isEnabled && !switches.first { $0.tag == 15 }!.isEnabled)
+        precondition(switches.first { $0.tag == 17 }!.isEnabled)
+        toggle(8)
+        precondition(slider.isEnabled && slider.doubleValue == 214)
+    }
+}
+
+private extension WidgetChecks {
+    static func checkMotionAndTiming() {
+        let screen = CGRect(x: -1440, y: 0, width: 1440, height: 900)
+        precondition(FullScreenPlayback.coversScreen(screen, screen: screen))
+        precondition(!FullScreenPlayback.coversScreen(screen.insetBy(dx: 0, dy: 24), screen: screen))
+        precondition(!FullScreenPlayback.coversScreen(screen.offsetBy(dx: 1440, dy: 0), screen: screen))
+        Settings.showNowPlaying = false
+        Settings.showLyrics = true
+        let value = "超长测试文本用于验证滚动速度与剩余时间无关的刷新频率"
+        let local = TimedLyrics("[00:02]\(value)\n[00:07]时间测试乙\n[00:25]时间测试丙\n[00:28]\n[00:35]时间测试丁")
+        let store = NowPlayingStore()
+        let player = NowPlayingWidget(store: store, lookup: LyricsLookup(local: { _ in local }), send: { _ in })
+        player.start()
+        Settings.showNowPlaying = true
+        Settings.nowPlayingWidgetWidth = 225
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 30),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView!.addSubview(player.contentView!)
+        defer {
+            Settings.showLyrics = false
+            Settings.lyricOffsetSteps = 0
+            Settings.animateLyrics = true
+            Settings.gamePowerSaving = true
+            Settings.nowPlayingWidgetWidth = 340
+            player.contentView?.removeFromSuperview()
+            player.stop()
+        }
+        var track = NowPlayingStore.Track(title: "示例", artist: "测试者", playing: true,
+                                          bundleIdentifier: "com.kugou.kgyouth", duration: 40)
+        func show(_ elapsed: Double, playing: Bool = true, live: String? = nil) {
+            track.timestamp = Date()
+            track.elapsedTime = elapsed
+            track.playing = playing
+            track.playerLyric = live
+            store.onTrackChanged?(track)
+        }
+        func wait(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+        let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        show(0)
+        wait(0.15)
+        precondition(player.displayedLyric == "♪" && player.noteAnimating == motion, player.lyricDiagnostics)
+        precondition(store.lyricSource == "本地 LRC" && store.backupStatus == "使用中")
+        player.setPresentation(visible: true, fullScreen: true)
+        precondition(player.backgroundFPS == 12 && player.progressAnimating)
+        Settings.gamePowerSaving = false
+        player.setPresentation(visible: true, fullScreen: true)
+        precondition(player.backgroundFPS == 30)
+        Settings.gamePowerSaving = true
+        player.setPresentation(visible: true, fullScreen: true)
+        show(5)
+        precondition(player.lyricFading == motion)
+        wait(0.18)
+        precondition(player.displayedLyric == value && player.isLyricScrolling && player.lyricScrollOffset > 0)
+        show(5.2, playing: false)
+        let paused = player.lyricScrollOffset
+        wait(0.12)
+        precondition(player.lyricScrollOffset == paused && !player.progressAnimating && !player.isLyricScrolling)
+        show(5.3)
+        player.setPresentation(visible: false, fullScreen: true)
+        precondition(!player.progressAnimating && !player.isLyricScrolling && !player.noteAnimating)
+        wait(0.12)
+        precondition(player.lyricScrollOffset == paused)
+        player.setPresentation(visible: true, fullScreen: true)
+        show(5.7)
+        wait(1.2)
+        precondition(!player.isLyricScrolling && player.lyricScrollOffset > paused && player.backgroundFPS == 12)
+        wait(0.22)
+        precondition(player.displayedLyric == "时间测试乙")
+        show(13.8)
+        wait(0.35)
+        precondition(player.displayedLyric == "♪" && player.noteAnimating == motion)
+        Settings.animateLyrics = false
+        player.applyLayout()
+        precondition(!player.noteAnimating)
+        Settings.animateLyrics = true
+        show(24.8)
+        wait(0.35)
+        precondition(player.displayedLyric == "时间测试丙" && !player.noteAnimating)
+        show(29)
+        precondition(player.displayedLyric == "♪" && player.noteAnimating == motion)
+        player.setPresentation(visible: false, fullScreen: false)
+        precondition(!player.noteAnimating)
+        player.setPresentation(visible: true, fullScreen: false)
+        precondition(player.backgroundFPS == 30 && player.noteAnimating == motion)
+        show(6.8, playing: false, live: "实时测试")
+        precondition(store.lyricSource == "酷狗实时歌词" && store.backupStatus == "已就绪 · 本地 LRC")
+        Settings.lyricOffsetSteps = 3
+        player.applyLayout()
+        precondition(player.displayedLyric == "时间测试乙" && store.lyricsStatus == .synced)
+        show(7.2, playing: false)
+        Settings.lyricOffsetSteps = -3
+        player.applyLayout()
+        precondition(player.displayedLyric == value)
+        Settings.lyricOffsetSteps = 0
+        player.applyLayout()
+        precondition(player.displayedLyric == "时间测试乙")
     }
 }

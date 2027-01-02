@@ -3,18 +3,25 @@ import Foundation
 /// 只查询同步文本。时长在本机用来区分同名歌曲、演唱会和录音室版本。
 actor LyricsLookup {
     typealias Song = LyricsSource.Song
-    static let shared = LyricsLookup()
+    static let shared = LyricsLookup(disk: LyricsCache.standard)
 
     private let session: URLSession
     private let local: (Song) -> TimedLyrics?
-    private var retryAfter = Date.distantPast
+    private enum Service { case lrclib, netease }
+    private let disk: LyricsCache?
+    private let retryDelays: [Duration]
+    private var retryAfter: [Service: Date] = [:]
     private struct Key: Hashable {
         let song: Song
         let allowNetease: Bool
     }
     private var cache: [Key: (lyrics: TimedLyrics?, until: Date)] = [:]
 
-    init(session: URLSession? = nil, local: @escaping (Song) -> TimedLyrics? = LyricsSource.automatic) {
+    init(session: URLSession? = nil, disk: LyricsCache? = nil,
+         retryDelays: [Duration] = [.seconds(2), .seconds(8)],
+         local: @escaping (Song) -> TimedLyrics? = LyricsSource.automatic) {
+        self.disk = disk
+        self.retryDelays = retryDelays
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.urlCache = nil
@@ -28,45 +35,89 @@ actor LyricsLookup {
     func lyrics(for song: Song, allowNetease: Bool = false) async throws -> TimedLyrics? {
         let key = Key(song: song, allowNetease: allowNetease)
         try Task.checkCancellation()
-        if let hit = cache[key], hit.until > Date() { return hit.lyrics }
-        if let found = local(song) { return found }
+        if var found = local(song) {
+            found.source = .local
+            return found
+        }
         guard Self.canSearch(song) else { return nil }
+        if let hit = cache[key], hit.until > Date(), let found = hit.lyrics { return found }
+        if let found = disk?.lyrics(for: song, allowNetease: allowNetease) {
+            remember(found, for: key)
+            return found
+        }
+        if let hit = cache[key], hit.until > Date() { return hit.lyrics }
         // 等待播放器分批上报歌名、歌手及时间，也避免连续切歌时发送无用请求。
-        try await Task.sleep(nanoseconds: 450_000_000)
-        var match: TimedLyrics?
-        do {
-            match = try await search(song)
-            if match == nil, song.splitTitle {
-                // 部分播放器将歌曲名放在歌手前面。
-                try await Task.sleep(nanoseconds: 300_000_000)
-                match = try await search(Song(title: song.artist, artist: song.title, duration: Double(song.seconds)))
-            }
-            // 按首位歌手重试合唱曲，仍用全部歌手和时长核对候选结果。
-            let performers = Self.performers(song.artist)
-            if match == nil, performers.count > 1 {
-                try await Task.sleep(nanoseconds: 300_000_000)
-                match = try await search(song, artistQuery: performers[0])
-            }
-            if match == nil {
-                let traditional = song.converted(to: "Simplified-Traditional")
-                let alternate = traditional.key == song.key ? song.converted(to: "Traditional-Simplified") : traditional
-                if alternate.key != song.key {
-                    try await Task.sleep(nanoseconds: 300_000_000)
-                    match = try await search(alternate)
+        try await Task.sleep(for: .milliseconds(450))
+        var pending: [Service] = allowNetease ? [.lrclib, .netease] : [.lrclib]
+        var failure: Error?
+        for delay in [Duration.zero] + retryDelays {
+            if delay > .zero { try await Task.sleep(for: delay) }
+            var retry: [Service] = []
+            for service in pending {
+                try Task.checkCancellation()
+                do {
+                    if let until = retryAfter[service], until > Date() { throw URLError(.resourceUnavailable) }
+                    let result = try await (service == .lrclib ? primary(song) : netease(song))
+                    try Task.checkCancellation()
+                    if var result {
+                        result.source = service == .lrclib ? .lrclib : .netease
+                        remember(result, for: key)
+                        disk?.save(result, for: song, netease: service == .netease)
+                        return result
+                    }
+                } catch {
+                    try Task.checkCancellation()
+                    // 备用源可立即接手。只重试暂时失败的源，不重复请求已确认未命中的源。
+                    if Self.isTransient(error) { retry.append(service) }
+                    else { failure = error }
                 }
             }
-        } catch {
-            try Task.checkCancellation()
-            if !allowNetease { throw error }
+            pending = retry
+            if pending.isEmpty { break }
         }
-        if match == nil && allowNetease {
-            match = try await netease(song)
+        if let failure { throw failure }
+        guard pending.isEmpty else { throw URLError(.resourceUnavailable) }
+        remember(nil, for: key)
+        return nil
+    }
+
+    private static func isTransient(_ error: Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        switch error.code {
+        case .timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotFindHost,
+             .cannotConnectToHost, .dnsLookupFailed, .resourceUnavailable: return true
+        default: return false
         }
-        try Task.checkCancellation()
-        if cache.count >= 24, let key = cache.min(by: { $0.value.until < $1.value.until })?.key {
-            cache.removeValue(forKey: key)
+    }
+
+    private func remember(_ match: TimedLyrics?, for key: Key) {
+        if cache.count >= 24, let oldest = cache.min(by: { $0.value.until < $1.value.until })?.key {
+            cache.removeValue(forKey: oldest)
         }
         cache[key] = (match, Date().addingTimeInterval(match == nil ? 180 : 1800))
+    }
+
+    private func primary(_ song: Song) async throws -> TimedLyrics? {
+        var match = try await search(song)
+        if match == nil, song.splitTitle {
+            // 部分播放器将歌曲名放在歌手前面。
+            try await Task.sleep(nanoseconds: 300_000_000)
+            match = try await search(Song(title: song.artist, artist: song.title, duration: Double(song.seconds)))
+        }
+        // 按首位歌手重试合唱曲，仍用全部歌手和时长核对候选结果。
+        let performers = Self.performers(song.artist)
+        if match == nil, performers.count > 1 {
+            try await Task.sleep(nanoseconds: 300_000_000)
+            match = try await search(song, artistQuery: performers[0])
+        }
+        if match == nil {
+            let traditional = song.converted(to: "Simplified-Traditional")
+            let alternate = traditional.key == song.key ? song.converted(to: "Traditional-Simplified") : traditional
+            if alternate.key != song.key {
+                try await Task.sleep(nanoseconds: 300_000_000)
+                match = try await search(alternate)
+            }
+        }
         return match
     }
 
@@ -78,9 +129,19 @@ actor LyricsLookup {
         }
     }
 
+    private func checkResponse(_ http: HTTPURLResponse, service: Service) throws {
+        if http.statusCode == 429 || http.statusCode == 503 {
+            let wait = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? (http.statusCode == 429 ? 60 : 1)
+            retryAfter[service] = Date().addingTimeInterval(max(1, wait) * Double.random(in: 1.02...1.2))
+        }
+        if http.statusCode == 408 || http.statusCode == 429 || (500...599).contains(http.statusCode) {
+            throw URLError(.resourceUnavailable)
+        }
+    }
+
     private func search(_ song: Song, artistQuery: String? = nil) async throws -> TimedLyrics? {
         try Task.checkCancellation()
-        guard Date() >= retryAfter else { throw URLError(.resourceUnavailable) }
+        if let until = retryAfter[.lrclib], until > Date() { throw URLError(.resourceUnavailable) }
         var url = URLComponents(string: "https://lrclib.net/api/search")!
         var fields = [URLQueryItem(name: "track_name", value: song.title)]
         if !song.artist.isEmpty { fields.append(URLQueryItem(name: "artist_name", value: artistQuery ?? song.artist)) }
@@ -94,10 +155,7 @@ actor LyricsLookup {
         let (data, response) = try await session.data(for: request)
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        if http.statusCode == 429 || http.statusCode == 503 {
-            let wait = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 60
-            retryAfter = Date().addingTimeInterval(max(1, wait) * Double.random(in: 1.02...1.2))
-        }
+        try checkResponse(http, service: .lrclib)
         if http.statusCode == 404 { return nil }
         guard http.statusCode == 200, http.mimeType == "application/json", data.count <= 5_000_000
         else { throw URLError(.badServerResponse) }
@@ -147,7 +205,9 @@ actor LyricsLookup {
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         let (data, response) = try await session.data(for: request)
         try Task.checkCancellation()
-        guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 2_000_000 else {
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        try checkResponse(http, service: .netease)
+        guard http.statusCode == 200, data.count <= 2_000_000 else {
             throw URLError(.badServerResponse)
         }
         return data

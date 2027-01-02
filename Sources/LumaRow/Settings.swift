@@ -14,6 +14,12 @@ enum SettingsKey {
     static let showQuotaWidgets = "showQuotaWidgets"
     static let showNowPlaying = "showNowPlaying"
     static let showLyrics = "showLyrics"
+    static let adaptiveLyricsWidth = "adaptiveLyricsWidth"
+    static let compactMusicWidth = "compactMusicWidth"
+    static let autoCalibrateLyrics = "autoCalibrateLyrics"
+    static let lyricOffsetSteps = "lyricOffsetSteps"
+    static let animateLyrics = "animateLyrics"
+    static let gamePowerSaving = "gamePowerSaving"
     static let neteaseLyrics = "neteaseLyrics"
     static let dockIconSpacing = "dockIconSpacing"
     static let quotaWidgetWidth = "quotaWidgetWidth"
@@ -33,6 +39,8 @@ enum Settings {
     static let nowPlayingWidgetWidthRange = 110 ... 300
     static let lyricWidgetWidthRange = 188 ... 420
     static let nowPlayingWidgetDefaultWidth = 210
+    static let compactWidthRange = 160 ... 300
+    static let offsetRange = -50 ... 50
     /// Dock 吃满剩余宽度时的下限，避免被额度区挤没
     static let dockMinWidth = 160
 
@@ -55,6 +63,12 @@ enum Settings {
             SettingsKey.showQuotaWidgets: true,
             SettingsKey.showNowPlaying: false,
             SettingsKey.showLyrics: false,
+            SettingsKey.adaptiveLyricsWidth: true,
+            SettingsKey.compactMusicWidth: 200,
+            SettingsKey.autoCalibrateLyrics: true,
+            SettingsKey.lyricOffsetSteps: 0,
+            SettingsKey.animateLyrics: true,
+            SettingsKey.gamePowerSaving: true,
             SettingsKey.neteaseLyrics: false,
             SettingsKey.nowPlayingWidgetWidth: Settings.nowPlayingWidgetDefaultWidth
         ])
@@ -146,6 +160,37 @@ enum Settings {
         set { defaults.set(newValue, forKey: SettingsKey.showLyrics) }
     }
 
+    static var adaptiveLyricsWidth: Bool {
+        get { defaults.bool(forKey: SettingsKey.adaptiveLyricsWidth) }
+        set { defaults.set(newValue, forKey: SettingsKey.adaptiveLyricsWidth) }
+    }
+
+    static var compactMusicWidth: Int {
+        get { compactWidthRange.clamp(defaults.integer(forKey: SettingsKey.compactMusicWidth)) }
+        set { defaults.set(compactWidthRange.clamp(newValue), forKey: SettingsKey.compactMusicWidth) }
+    }
+
+    static var autoCalibrateLyrics: Bool {
+        get { defaults.bool(forKey: SettingsKey.autoCalibrateLyrics) }
+        set { defaults.set(newValue, forKey: SettingsKey.autoCalibrateLyrics) }
+    }
+
+    /// 每档 0.1 秒，正数提前。存整数避免反复加减产生误差。
+    static var lyricOffsetSteps: Int {
+        get { offsetRange.clamp(defaults.integer(forKey: SettingsKey.lyricOffsetSteps)) }
+        set { defaults.set(offsetRange.clamp(newValue), forKey: SettingsKey.lyricOffsetSteps) }
+    }
+
+    static var animateLyrics: Bool {
+        get { defaults.bool(forKey: SettingsKey.animateLyrics) }
+        set { defaults.set(newValue, forKey: SettingsKey.animateLyrics) }
+    }
+
+    static var gamePowerSaving: Bool {
+        get { defaults.bool(forKey: SettingsKey.gamePowerSaving) }
+        set { defaults.set(newValue, forKey: SettingsKey.gamePowerSaving) }
+    }
+
     static var neteaseLyrics: Bool {
         get { defaults.bool(forKey: SettingsKey.neteaseLyrics) }
         set { defaults.set(newValue, forKey: SettingsKey.neteaseLyrics) }
@@ -227,7 +272,12 @@ enum Settings {
     }
 
     static var dockViewportWidth: Int {
-        let widget = (showQuotaWidgets ? quotaWidgetWidth : 0) + (showNowPlaying ? nowPlayingWidgetWidth : 0)
+        dockViewportWidth(musicWidth: nowPlayingWidgetWidth)
+    }
+
+    /// 临时收窄音乐区时，空位全部归 Dock，不改变布局编辑器的宽度和额度上限。
+    static func dockViewportWidth(musicWidth: Int) -> Int {
+        let widget = (showQuotaWidgets ? quotaWidgetWidth : 0) + (showNowPlaying ? musicWidth : 0)
         return max(dockMinWidth, dockContentWidth - widget)
     }
 

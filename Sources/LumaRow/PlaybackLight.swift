@@ -65,7 +65,7 @@ final class PlaybackLight {
     }
 
     func update(_ track: NowPlayingStore.Track?) {
-        guard panel != nil, let track, track.playing, !track.title.isEmpty,
+        guard panel != nil, let track, track.playing, !track.title.isEmpty || track.playerLyric != nil,
               track.progress(at: Date()) != 1 else { stop(); return }
         self.track = track
         guard timer == nil else { return }

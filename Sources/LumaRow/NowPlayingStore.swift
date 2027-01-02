@@ -6,7 +6,12 @@ import AppKit
 /// 由 Apple 平台二进制 /usr/bin/perl 加载 MediaRemoteAdapter.framework，以 JSON 行流式输出播放信息。
 /// 通道失效（系统更新封堵等）时静默降级为「无播放」，不影响其它功能。
 final class NowPlayingStore {
-    static let shared = NowPlayingStore()
+    static let shared = NowPlayingStore(titleMemory: LyricsCache.standard.map(KugouTitleMemory.init))
+    private let titleMemory: KugouTitleMemory?
+
+    init(titleMemory: KugouTitleMemory? = nil) {
+        self.titleMemory = titleMemory
+    }
 
     struct Track {
         var title = ""
@@ -22,6 +27,9 @@ final class NowPlayingStore {
         var playbackRate = 1.0
         var timestamp: Date?
         var hasProgress = true
+        var contentItemIdentifier: String?
+        /// 部分播放器会把正在唱的一句写入系统的标题字段。
+        var playerLyric: String?
 
         var song: LyricsSource.Song {
             .init(title: title, artist: artist, duration: duration,
@@ -38,6 +46,48 @@ final class NowPlayingStore {
             let delta = playing ? max(0, now.timeIntervalSince(timestamp ?? now)) * playbackRate : 0
             return max(0, elapsedTime + delta)
         }
+
+        /// 酷狗全屏时每句都会换标题和 contentItemIdentifier，但专辑、歌手、封面和时间轴不变。
+        private func continuesKugouPlayback(_ previous: Track) -> Bool {
+            guard duration > 0, hasProgress, previous.hasProgress, !artist.isEmpty else { return false }
+            // 进入全屏前只有「歌手 - 歌名」，进入后才有单独的歌手、专辑字段。
+            if previous.artist.isEmpty, previous.album.isEmpty, artist == previous.song.artist {
+                return abs(elapsedTime - previous.position(at: timestamp ?? Date())) < 3
+            }
+            guard artist == previous.artist, album == previous.album else { return false }
+            if let artwork, let oldCover = previous.artwork { return artwork === oldCover }
+            return !album.isEmpty
+        }
+
+        /// 播放器报回「歌名 - 歌手」时，以这条元数据为准，包括真正切歌的情况。
+        mutating func resolvePlayerLyric(after previous: Track?, timingChanged: Bool) {
+            guard bundleIdentifier.lowercased().hasPrefix("com.kugou."), title != previous?.title else { return }
+            let candidate = LyricsSource.Song(title: title, artist: "", kugou: true)
+            if !candidate.artist.isEmpty,
+               artist.isEmpty || candidate.artist == artist || candidate.title == artist { return }
+            let line = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let previous, bundleIdentifier == previous.bundleIdentifier else {
+                // 概念版全屏中途接入时，第一条也可能只有单句。不要拿它去匹配歌名。
+                if bundleIdentifier == "com.kugou.kgyouth", !artist.isEmpty, !album.isEmpty,
+                   contentItemIdentifier != nil, duration > 0, hasProgress, elapsedTime > 2, !line.isEmpty {
+                    playerLyric = line
+                    title = ""
+                }
+                return
+            }
+            guard abs(duration - previous.duration) < 0.01 else { return }
+            if contentItemIdentifier != previous.contentItemIdentifier {
+                guard continuesKugouPlayback(previous) else { return }
+            } else if contentItemIdentifier == nil, title != previous.playerLyric {
+                guard duration > 0, playing, previous.playing, previous.hasProgress,
+                      !previous.song.artist.isEmpty else { return }
+            }
+            if timingChanged, hasProgress, elapsedTime < 2, previous.position(at: timestamp ?? Date()) > 4,
+               title != previous.playerLyric { return }
+            if !line.isEmpty, line != previous.song.title { playerLyric = line }
+            title = previous.title
+            if artist.isEmpty { artist = previous.artist }
+        }
     }
 
     static let lyricsStatusChanged = Notification.Name("LumaRow.LyricsStatusChanged")
@@ -45,16 +95,24 @@ final class NowPlayingStore {
         case waiting = "等待播放"
         case searching = "正在匹配"
         case synced = "已匹配同步歌词"
+        case player = "正在显示播放器歌词"
         case missing = "暂无匹配的同步歌词"
         case unavailable = "暂时无法连接歌词服务"
         case noProgress = "播放器未提供进度"
     }
-    var lyricsStatus: LyricsStatus = .waiting {
-        didSet {
-            if oldValue != lyricsStatus {
-                NotificationCenter.default.post(name: Self.lyricsStatusChanged, object: nil)
-            }
-        }
+    private(set) var lyricsStatus: LyricsStatus = .waiting
+    private(set) var lyricSource = LyricsStatus.waiting.rawValue
+    private(set) var backupStatus = LyricsStatus.waiting.rawValue
+
+    func updateLyricsStatus(_ status: LyricsStatus, lookup: LyricsStatus, source: TimedLyrics.Source?, kugou: Bool) {
+        let live = status == .player
+        let current = live ? (kugou ? "酷狗实时歌词" : "播放器实时歌词") : (source?.rawValue ?? status.rawValue)
+        let backup = source.map { live ? "已就绪 · " + $0.rawValue : "使用中" } ?? lookup.rawValue
+        guard status != lyricsStatus || current != lyricSource || backup != backupStatus else { return }
+        lyricsStatus = status
+        lyricSource = current
+        backupStatus = backup
+        NotificationCenter.default.post(name: Self.lyricsStatusChanged, object: nil)
     }
 
     var onTrackChanged: ((Track?) -> Void)?
@@ -254,13 +312,7 @@ final class NowPlayingStore {
         let payload = object["payload"] as? [String: Any] ?? [:]
         let isDiff = object["payload"] is [String: Any] && (object["diff"] as? Bool) == true
         if isDiff {
-            // 切歌时不能继承上一首的秒数；单独上报进度时也不能沿用旧时间戳。
-            let changedTitle = (payload["title"] as? String).map { $0 != track?.title } ?? false
-            let changedPlayer = (payload["bundleIdentifier"] as? String).map { $0 != track?.bundleIdentifier } ?? false
-            if let track, payload["elapsedTime"] == nil,
-               (changedTitle && !track.title.isEmpty) || (changedPlayer && !track.bundleIdentifier.isEmpty) {
-                state.removeValue(forKey: "elapsedTime")
-            }
+            // 单独上报进度时不能沿用旧时间戳。
             if payload["elapsedTime"] != nil && payload["timestamp"] == nil {
                 state.removeValue(forKey: "timestamp")
             }
@@ -284,7 +336,6 @@ final class NowPlayingStore {
             onTrackChanged?(nil)
             return
         }
-        let rawTitle = state["title"] as? String ?? ""
         var commands: [Int: String] = [:]
         for command in state["supportedCommands"] as? [[String: Any]] ?? [] {
             guard let id = command["id"] as? Int, let name = command["name"] as? String,
@@ -301,21 +352,17 @@ final class NowPlayingStore {
         let now = Date()
         let reportedRate = (state["playbackRate"] as? NSNumber)?.doubleValue ?? 1
         let rate = reportedRate > 0 ? reportedRate : 1
-        // 以播放器纠正后的进度为准。暂停、倍速或回退时也要让歌词回到相应位置。
-        let sameSong = track?.title == rawTitle && track?.artist == (state["artist"] as? String ?? "")
         let seconds = (state["elapsedTime"] as? NSNumber)?.doubleValue
         let hasProgress = seconds.map { $0.isFinite && $0 >= 0 } ?? false
         var estimate = seconds ?? 0
         if !hasProgress {
             estimate = 0
-        } else if !timingChanged, sameSong, let track {
-            estimate = track.position(at: now)
         } else if playingNow, let timestampDate {
             estimate += max(0, now.timeIntervalSince(timestampDate)) * rate
         }
 
-        let next = Track(
-            title: rawTitle,
+        var next = Track(
+            title: state["title"] as? String ?? "",
             artist: state["artist"] as? String ?? "",
             album: state["album"] as? String ?? "",
             playing: playingNow,
@@ -326,8 +373,24 @@ final class NowPlayingStore {
             duration: (state["duration"] as? NSNumber)?.doubleValue ?? 0,
             playbackRate: rate,
             timestamp: now,
-            hasProgress: hasProgress
+            hasProgress: hasProgress,
+            contentItemIdentifier: state["contentItemIdentifier"] as? String
         )
+        next.resolvePlayerLyric(after: track, timingChanged: timingChanged)
+        if Settings.showLyrics { titleMemory?.resolve(&next) }
+        if let track {
+            // 识别播放器歌词后再判断是否切歌，避免把每句都当成新曲、丢掉进度。
+            if !timingChanged {
+                if (!track.title.isEmpty && next.title != track.title)
+                    || (!track.bundleIdentifier.isEmpty && next.bundleIdentifier != track.bundleIdentifier) {
+                    state.removeValue(forKey: "elapsedTime")
+                    next.hasProgress = false
+                    next.elapsedTime = 0
+                } else if hasProgress, next.title == track.title, next.artist == track.artist {
+                    next.elapsedTime = track.position(at: now)
+                }
+            }
+        }
         track = next
         let fingerprint = "\(next.title)|\(next.artist)|\(next.playing)|\(next.artwork != nil)"
         if fingerprint != lastTrackFingerprint {

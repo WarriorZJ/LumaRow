@@ -18,14 +18,52 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
     /// 光墙进度背景（A 方案）：进度经过时点亮光柱并驻留辉光
     private let lightWall = LightWallView()
     private var currentTrack: NowPlayingStore.Track?
+    private var currentSong: LyricsSource.Song?
     private var lyrics: TimedLyrics?
     private var lineTimer: Timer?
+    private var playerLinePosition: TimeInterval?
+    private var matchedLineStart: TimeInterval?
+    private var calibration = LyricCalibration()
+    private var lineRevision = 0
     private let lookup: LyricsLookup
     private var lookupTask: Task<Void, Never>?
     private var requestedSong: LyricsSource.Song?
     private var useFallback = false
+    private var lookupStatus: NowPlayingStore.LyricsStatus = .waiting
+    private var hasPlayerLyrics = false
+    private var compactMusic = false
     private var showingLine = false
-    private var splitLayout: Bool { Settings.showLyrics && isEnabled && currentTrack?.song.title.isEmpty == false }
+    private var splitLayout: Bool {
+        Settings.showLyrics && isEnabled && (currentTrack?.playerLyric != nil || currentSong?.title.isEmpty == false)
+    }
+    private var fallbackTitle: String { currentTrack?.playing == true ? "正在播放" : "未在播放" }
+    private var songColumnWidth: CGFloat = 0
+    private let splitButtonWidth: CGFloat = 28
+    private let coverInset: CGFloat = 29
+    private let textPadding: CGFloat = 3
+    var onWidthChanged: (() -> Void)?
+    var onWidthFrame: (() -> Void)?
+    private var widthTimer: Timer?
+    private var widthTarget: Int?
+    private var presented = true
+    private var playIconState: Bool?
+    private var lastFontWidth: CGFloat = -1
+    private struct Layout: Equatable {
+        let size: NSSize
+        let split: Bool
+        let hasLyrics: Bool
+        let title: String
+        let artist: String
+    }
+    private var lastLayout: Layout?
+    private var animationsEnabled: Bool {
+        presented && Settings.animateLyrics && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+    var backgroundFPS: Int { lightWall.framesPerSecond }
+    var noteAnimating: Bool { lyricLabel.isPulsing }
+    var lyricFading: Bool { lyricLabel.isFading }
+    var lyricScrollOffset: CGFloat { lyricLabel.scrollOffset }
+    var effectiveWidth: Int { Int(viewport.fixedWidth) }
 
     private lazy var touchBarItem: NSCustomTouchBarItem = {
         let item = NSCustomTouchBarItem(identifier: itemID)
@@ -47,7 +85,7 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
     var songArea: NSRect { titleLabel.frame }
     var isLyricScrolling: Bool { lyricLabel.isScrolling }
     var lyricDiagnostics: String {
-        "lyrics status=\(store.lyricsStatus.rawValue) lines=\(lyrics?.lines.count ?? 0) showing=\(showingLine) left=\(Int(titleLabel.frame.width)) right=\(Int(lyricLabel.frame.width)) font=\(lyricSize) scrolling=\(isLyricScrolling) keepLit=\(playbackLight?.active == true)"
+        "lyrics status=\(store.lyricsStatus.rawValue) lines=\(lyrics?.lines.count ?? 0) revision=\(lineRevision) showing=\(showingLine) left=\(Int(titleLabel.frame.width)) right=\(Int(lyricLabel.frame.width)) font=\(lyricSize) scrolling=\(isLyricScrolling) keepLit=\(playbackLight?.active == true) fps=\(progressAnimating ? backgroundFPS : 0) note=\(noteAnimating) delayMs=\(Int((calibration.delay * 1000).rounded()))"
     }
 
     init(store: NowPlayingStore = .shared, lookup: LyricsLookup = .shared,
@@ -71,9 +109,12 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
     }
 
     func stop() {
+        cancelWidthAnimation()
         playbackLight?.stop()
         lookupTask?.cancel()
         requestedSong = nil
+        compactMusic = false
+        hasPlayerLyrics = false
         lyrics = nil
         lineTimer?.invalidate()
         store.stop()
@@ -92,6 +133,11 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
     }
 
     func applyLayout() {
+        cancelWidthAnimation()
+        if !Settings.autoCalibrateLyrics {
+            calibration = LyricCalibration()
+            matchedLineStart = nil
+        }
         rebuild()
     }
 
@@ -105,6 +151,13 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
         viewport.layer?.cornerRadius = 7
         viewport.layer?.masksToBounds = true
         viewport.layer?.backgroundColor = NSColor(hue: 0.57, saturation: 0.68, brightness: 0.13, alpha: 1).cgColor
+        // 切换全屏空间时系统可重新挂载同一个 item，按实际视口恢复两栏和字号。
+        viewport.onLayout = { [weak self] in
+            guard let self else { return }
+            let previous = self.lyricArea.width
+            self.layoutSubviews()
+            if previous != self.lyricArea.width { self.syncLine() }
+        }
         titleLabel.font = .systemFont(ofSize: 10, weight: .medium)
         titleLabel.textColor = .white
         viewport.addSubview(lightWall)
@@ -112,6 +165,7 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
         viewport.addSubview(titleLabel)
         artistLabel.textColor = NSColor.white.withAlphaComponent(0.74)
         viewport.addSubview(artistLabel)
+        lyricLabel.wantsLayer = true
         lyricLabel.centersText = true
         viewport.addSubview(lyricLabel)
         for button in [infoButton, previousButton, playButton, nextButton] {
@@ -130,29 +184,50 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
         rebuild()
     }
 
+    private var desiredWidth: Int {
+        let width = Settings.nowPlayingWidgetWidth
+        if Settings.showLyrics, isEnabled, Settings.adaptiveLyricsWidth, compactMusic {
+            return min(width, Settings.compactMusicWidth)
+        }
+        return width
+    }
+
+    private func setWidth(_ value: Int) {
+        let width = CGFloat(value)
+        if viewport.fixedWidth != width || viewport.frame.isEmpty {
+            viewport.fixedWidth = width
+            viewport.setFrameSize(viewport.intrinsicContentSize)
+            viewport.invalidateIntrinsicContentSize()
+        }
+    }
+
     private func layoutSubviews() {
-        let width = CGFloat(Settings.nowPlayingWidgetWidth)
-        viewport.fixedWidth = width
-        viewport.setFrameSize(viewport.intrinsicContentSize)
-        viewport.invalidateIntrinsicContentSize()
+        let width = viewport.bounds.width
         let split = splitLayout
-        let buttonWidth: CGFloat = split ? 28 : (width >= 170 ? 32 : 28)
-        let infoWidth = width - 3 * buttonWidth
+        let showLine = split && (lyrics != nil || currentTrack?.playerLyric != nil)
+        let song = currentSong
+        let layout = Layout(size: viewport.bounds.size, split: split, hasLyrics: showLine,
+                            title: song.flatMap { $0.title.isEmpty ? nil : $0.title } ?? fallbackTitle, artist: song?.artist ?? "")
+        guard layout != lastLayout else { return }
+        if lastLayout?.split != split || lastLayout?.title != layout.title || lastLayout?.artist != layout.artist {
+            titleLabel.font = .systemFont(ofSize: split ? 11 : 10, weight: split ? .semibold : .medium)
+            artistLabel.font = .systemFont(ofSize: 10, weight: .regular)
+            let titleWidth = (layout.title as NSString).size(withAttributes: [.font: titleLabel.font]).width
+            let artistWidth = (layout.artist as NSString).size(withAttributes: [.font: artistLabel.font]).width
+            songColumnWidth = min(68, ceil(max(32, titleWidth, artistWidth)) + 1)
+        }
+        lastLayout = layout
+        let buttonWidth: CGFloat = split ? splitButtonWidth : (width >= 170 ? 32 : 28)
+        let infoWidth = max(0, width - 3 * buttonWidth)
         // 逐步给封面留位置，避免调宽时歌词区突然变窄。
-        let textX: CGFloat = split ? min(29, 4 + floor(max(0, width - CGFloat(Settings.lyricWidgetWidthRange.lowerBound)) * 0.45)) : 29
+        let extraWidth = max(0, width - CGFloat(Settings.lyricWidgetWidthRange.lowerBound))
+        let textX = showLine ? min(coverInset, 4 + floor(extraWidth * 0.45)) : coverInset
         let coverSize = floor(textX - 9)
         let showCover = coverSize >= 12
         let showTitle = split || infoWidth >= 62
-        let showArtist = split && currentTrack?.song.artist.isEmpty == false
-        let available = infoWidth - textX - 3
-        let song = currentTrack?.song
-        titleLabel.font = .systemFont(ofSize: split ? 11 : 10, weight: split ? .semibold : .medium)
-        artistLabel.font = .systemFont(ofSize: 10, weight: .regular)
-        let songWidth = ((song?.title ?? "") as NSString).size(withAttributes: [.font: titleLabel.font]).width
-        let artistWidth = ((song?.artist ?? "") as NSString).size(withAttributes: [.font: artistLabel.font]).width
-        let preferred = ceil(max(32, songWidth, artistWidth)) + 1
-        let showLine = split && lyrics != nil
-        let leftWidth = showLine ? min(preferred, 68, floor(available * 0.36)) : max(0, available)
+        let showArtist = split && !layout.artist.isEmpty
+        let available = max(0, infoWidth - textX - textPadding)
+        let leftWidth = showLine ? min(songColumnWidth, floor(available * 0.36)) : available
         let lyricX = textX + leftWidth + 8
         coverView.isHidden = !showCover
         if showCover {
@@ -180,23 +255,98 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
     }
 
     private func update(track: NowPlayingStore.Track?) {
+        // 进度或封面更新不能把同一句旧歌词当作刚收到的新句。
+        let song = track?.song
+        let changed = currentSong != song || currentTrack?.bundleIdentifier != track?.bundleIdentifier
+        if changed {
+            hasPlayerLyrics = false
+            calibration = LyricCalibration()
+        }
+        if changed || currentTrack?.playerLyric != track?.playerLyric {
+            playerLinePosition = track?.playerLyric == nil ? nil : track?.position(at: Date())
+            matchedLineStart = nil
+            // 中途接入时首句可能已经停留很久，只有实际换句才可作为校时依据。
+            if !changed, Settings.autoCalibrateLyrics, let track, track.playing, track.hasProgress,
+               let live = track.playerLyric, let position = playerLinePosition, let lyrics {
+                matchedLineStart = calibration.observe(live, at: position, in: lyrics)
+            }
+        }
+        currentSong = song
         currentTrack = track
         updateLight()
         refreshLyrics()
-        rebuild()
+        rebuildForPlayback()
     }
 
     private func updateLight() {
-        let enabled = Settings.enabled && isEnabled && Settings.keepTouchBarLit
+        let enabled = presented && Settings.enabled && isEnabled && Settings.keepTouchBarLit
         playbackLight?.update(enabled ? currentTrack : nil)
     }
 
+    func setPresentation(visible: Bool, fullScreen: Bool) {
+        let changed = presented != visible
+        presented = visible
+        lightWall.framesPerSecond = visible ? (fullScreen && Settings.gamePowerSaving ? 12 : 30) : 0
+        guard changed else { return }
+        if !visible, let target = widthTarget {
+            cancelWidthAnimation()
+            setWidth(target)
+            layoutSubviews()
+            onWidthFrame?()
+        }
+        updateLight()
+        syncLine()
+    }
+
+    private func cancelWidthAnimation() {
+        widthTimer?.invalidate()
+        widthTimer = nil
+        widthTarget = nil
+    }
+
+    private func rebuildForPlayback() {
+        let from = effectiveWidth
+        let to = desiredWidth
+        if widthTarget != to {
+            cancelWidthAnimation()
+            if from != to, animationsEnabled, viewport.window != nil, !viewport.isHiddenOrHasHiddenAncestor {
+                widthTarget = to
+                let start = ProcessInfo.processInfo.systemUptime
+                // 每帧仅更新两块视口，整条 Touch Bar 在动画结束时才重新确认尺寸。
+                let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] timer in
+                    guard let self else { timer.invalidate(); return }
+                    let t = min(1, (ProcessInfo.processInfo.systemUptime - start) / 0.25)
+                    let eased = t * t * (3 - 2 * t)
+                    let width = from + Int((Double(to - from) * eased).rounded())
+                    if width != self.effectiveWidth {
+                        self.setWidth(width)
+                        self.layoutSubviews()
+                        if !self.lyricLabel.isHidden { self.syncLine() }
+                        self.onWidthFrame?()
+                    }
+                    if t >= 1 {
+                        self.cancelWidthAnimation()
+                        self.onWidthChanged?()
+                    }
+                }
+                widthTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        }
+        rebuild()
+        if from != effectiveWidth { onWidthChanged?() }
+    }
+
     private func rebuild() {
+        if widthTarget == nil { setWidth(desiredWidth) }
         layoutSubviews()
         let track = currentTrack
         let playing = track?.playing == true
-        playButton.image = tintedSymbol(named: playing ? "pause.fill" : "play.fill", pointSize: 14, color: .white)
-        playButton.setAccessibilityLabel(playing ? "暂停" : "播放")
+        if playing != playIconState {
+            playIconState = playing
+            playButton.image = tintedSymbol(named: playing ? "pause.fill" : "play.fill", pointSize: 14, color: .white)
+            playButton.setAccessibilityLabel(playing ? "暂停" : "播放")
+        }
         syncLine()
         if coverView.artwork !== track?.artwork { coverView.artwork = track?.artwork }
         lightWall.apply(track)
@@ -204,12 +354,14 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
 
     private func refreshLyrics() {
         let active = Settings.enabled && isEnabled && Settings.showLyrics
-        let song = currentTrack?.song
+        if currentTrack?.playerLyric != nil { hasPlayerLyrics = true }
+        if !active || hasPlayerLyrics { compactMusic = false }
+        let song = currentSong
         let hasTitle = song?.title.isEmpty == false
         let canSync = currentTrack?.hasProgress == true
         let wanted = active && hasTitle && canSync ? song : nil
         if wanted == nil {
-            store.lyricsStatus = active && hasTitle && !canSync ? .noProgress : .waiting
+            lookupStatus = active && hasTitle && !canSync ? .noProgress : .waiting
         }
         let fallback = Settings.neteaseLyrics
         guard wanted != requestedSong || fallback != useFallback else { return }
@@ -217,22 +369,45 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
         lookupTask?.cancel()
         lineTimer?.invalidate()
         lyrics = nil
+        calibration = LyricCalibration()
+        matchedLineStart = nil
         requestedSong = wanted
         guard let wanted else { return }
-        store.lyricsStatus = .searching
+        lookupStatus = .searching
         lookupTask = Task { @MainActor [weak self, lookup] in
+            let found: TimedLyrics?
+            let status: NowPlayingStore.LyricsStatus
             do {
-                let found = try await lookup.lyrics(for: wanted, allowNetease: fallback)
-                guard !Task.isCancelled, let self, self.requestedSong == wanted else { return }
-                self.lyrics = found
-                self.store.lyricsStatus = found == nil ? .missing : .synced
-                self.rebuild()
+                found = try await lookup.lyrics(for: wanted, allowNetease: fallback)
+                status = found == nil ? .missing : .synced
             } catch {
-                guard !Task.isCancelled, let self, self.requestedSong == wanted else { return }
-                self.store.lyricsStatus = .unavailable
-                self.rebuild()
+                found = nil
+                status = .unavailable
             }
+            guard !Task.isCancelled, let self, self.requestedSong == wanted else { return }
+            self.lyrics = found
+            self.lookupStatus = status
+            if status == .unavailable {
+                // 网络故障无法确认这首歌是否有歌词，保留上一次确认的宽度。
+                self.rebuildForPlayback()
+                return
+            }
+            // 酷狗全屏的首句可能在前奏结束后才上报。在线匹配落空时给播放器留出时间。
+            let delay = self.playerLyricGracePeriod
+            if found == nil, delay > 0 {
+                self.rebuildForPlayback()
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled, self.requestedSong == wanted else { return }
+            }
+            self.compactMusic = found == nil && !self.hasPlayerLyrics
+            self.rebuildForPlayback()
         }
+    }
+
+    private var playerLyricGracePeriod: TimeInterval {
+        guard !compactMusic, !hasPlayerLyrics, let track = currentTrack,
+              track.bundleIdentifier == "com.kugou.kgyouth", !track.artist.isEmpty, !track.album.isEmpty else { return 0 }
+        return max(0, 20 - track.position(at: Date()))
     }
 
     /// 按右侧实际宽度选能放下整句的最大字号。缩到歌手字号仍超宽时才滚动。
@@ -248,44 +423,96 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
     }
 
     private func syncLine() {
-        lineTimer?.invalidate()
-        lineTimer = nil
         let playing = currentTrack?.playing == true
-        var title = playing ? "正在播放" : "未在播放"
+        var title = fallbackTitle
         var singer = ""
         var lineText = ""
         var seconds: Double?
+        var status = lookupStatus
         showingLine = false
-        if let track = currentTrack, !track.title.isEmpty {
-            if splitLayout {
-                title = track.song.title
-                singer = track.song.artist
-            } else {
+        if let track = currentTrack {
+            if splitLayout, let song = currentSong {
+                if !song.title.isEmpty { title = song.title }
+                singer = song.artist
+                let manual = Double(Settings.lyricOffsetSteps) / 10
+                let delay = (Settings.autoCalibrateLyrics ? calibration.delay : 0) - manual
+                let elapsed = track.position(at: Date()) - delay
+                let line = lyrics?.position(at: elapsed)
+                // 手动偏移只对有时间轴的歌词生效。偏移为零时优先保留播放器原句。
+                let playerNext = playerLinePosition.flatMap { lyrics?.position(at: $0 - delay).next }
+                let sameLine = matchedLineStart != nil && matchedLineStart == line?.start
+                if let live = track.playerLyric, manual == 0 || line == nil,
+                   playerNext == line?.next || sameLine {
+                    lineText = live
+                    showingLine = true
+                    status = .player
+                } else if let line {
+                    lineText = line.text ?? "♪"
+                    showingLine = line.text != nil
+                }
+                var next = line?.next
+                // 明示的空行立即显示音符。缺少空行标记的长间奏也安排独立切换时间。
+                let start = status == .player ? playerLinePosition.map { $0 - delay } : line?.start
+                let end = next ?? (track.duration - delay)
+                if showingLine, track.hasProgress, let start, end - start >= 12,
+                   next != nil || status == .player || (lyrics?.lines.count ?? 0) > 1 {
+                    let cutoff = start + min(12, max(7, Double(lineText.count) * 0.4))
+                    if elapsed >= cutoff {
+                        lineText = "♪"
+                        showingLine = false
+                    } else if cutoff < end {
+                        next = cutoff
+                    }
+                }
+                if playing, let next {
+                    seconds = max(0.02, (next - elapsed) / max(0.01, track.playbackRate))
+                }
+            } else if !track.title.isEmpty {
                 title = track.artist.isEmpty ? track.title : "\(track.title) · \(track.artist)"
             }
-            if let lyrics {
-                let elapsed = track.position(at: Date())
-                let line = lyrics.position(at: elapsed)
-                lineText = line.text ?? "♪"
-                showingLine = line.text != nil
-                if playing, let next = line.next {
-                    let delay = max(0.02, (next - elapsed) / max(0.01, track.playbackRate))
-                    seconds = delay
-                    let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in self?.syncLine() }
-                    lineTimer = timer
-                    RunLoop.main.add(timer, forMode: .common)
-                }
-            }
         }
+        scheduleLine(after: seconds)
+        store.updateLyricsStatus(status, lookup: lookupStatus, source: lyrics?.source,
+                                 kugou: currentTrack?.bundleIdentifier.hasPrefix("com.kugou.") == true)
         if titleLabel.text != title { titleLabel.text = title }
         if artistLabel.text != singer { artistLabel.text = singer }
-        let font = showingLine ? lyricFont(for: lineText) : NSFont.systemFont(ofSize: 11, weight: .medium)
-        if lyricLabel.font != font { lyricLabel.font = font }
-        if lyricLabel.text != lineText { lyricLabel.text = lineText }
+        let changed = lyricLabel.text != lineText
+        let motion = animationsEnabled && playing
+        if !motion || lineText.isEmpty {
+            lyricLabel.endFade()
+        } else if changed && !lyricLabel.text.isEmpty {
+            lyricLabel.beginFade(duration: min(0.16, (seconds ?? 1) / 3))
+        }
+        if changed || lastFontWidth != lyricLabel.bounds.width {
+            lastFontWidth = lyricLabel.bounds.width
+            let font = showingLine ? lyricFont(for: lineText) : NSFont.systemFont(ofSize: 14, weight: .medium)
+            if lyricLabel.font != font { lyricLabel.font = font }
+            lyricLabel.textColor = showingLine ? .white : NSColor.white.withAlphaComponent(0.82)
+        }
+        if changed {
+            lyricLabel.text = lineText
+            lineRevision += 1
+        }
+        lyricLabel.pulse = motion && !showingLine && lineText == "♪"
         lyricLabel.fitScroll(to: seconds)
-        lyricLabel.textColor = showingLine ? .white : NSColor.white.withAlphaComponent(0.62)
-        lyricLabel.needsDisplay = true
-        for label in [titleLabel, artistLabel, lyricLabel] { label.scrollPaused = !playing }
+        for label in [titleLabel, artistLabel, lyricLabel] { label.scrollPaused = !playing || !presented }
+    }
+
+    private func scheduleLine(after seconds: TimeInterval?) {
+        guard let seconds else {
+            lineTimer?.invalidate()
+            lineTimer = nil
+            return
+        }
+        let fire = Date().addingTimeInterval(seconds)
+        if let timer = lineTimer, timer.isValid, abs(timer.fireDate.timeIntervalSince(fire)) < 0.01 { return }
+        lineTimer?.invalidate()
+        let timer = Timer(fire: fire, interval: 0, repeats: false) { [weak self] _ in
+            self?.lineTimer = nil
+            self?.syncLine()
+        }
+        lineTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
 }
@@ -383,18 +610,30 @@ private final class LightWallView: NSView {
     private weak var sampledCover: NSImage?
     private(set) var artworkHue: CGFloat?
     var isAnimating: Bool { timer?.isValid == true }
+    var framesPerSecond = 30 {
+        didSet {
+            guard framesPerSecond != oldValue else { return }
+            timer?.invalidate()
+            timer = nil
+            syncTimer()
+            if framesPerSecond > 0 { needsDisplay = true }
+        }
+    }
 
     override var isFlipped: Bool { true }
 
     func apply(_ track: NowPlayingStore.Track?) {
         let cover = Settings.artworkColors ? track?.artwork : nil
-        if sampledCover !== cover || (cover == nil && artworkHue != nil) {
+        let changeColor = sampledCover !== cover || (cover == nil && artworkHue != nil)
+        if changeColor {
             sampledCover = cover
             artworkHue = cover.flatMap(Self.dominantHue)
         }
+        let redraw = changeColor || playing != (track?.playing == true) || self.track?.duration != track?.duration
+            || self.track?.hasProgress != track?.hasProgress || self.track?.elapsedTime != track?.elapsedTime
         self.track = track
         syncTimer()
-        needsDisplay = true
+        if redraw && !isAnimating && framesPerSecond > 0 { needsDisplay = true }
     }
 
     /// 在缩略图中按色相统计，忽略透明、灰白和接近黑色的区域。
@@ -433,13 +672,13 @@ private final class LightWallView: NSView {
     }
 
     private func syncTimer() {
-        guard playing, window != nil, let progress = track?.progress(at: Date()), progress < 1 else {
+        guard framesPerSecond > 0, playing, window != nil, !isHiddenOrHasHiddenAncestor, let progress = track?.progress(at: Date()), progress < 1 else {
             timer?.invalidate()
             timer = nil
             return
         }
         guard timer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] timer in
+        let timer = Timer(timeInterval: 1.0 / Double(framesPerSecond), repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             self.time += CGFloat(timer.timeInterval)
             self.needsDisplay = true
@@ -466,9 +705,9 @@ private final class LightWallView: NSView {
         streaks.sort { $0.x < $1.x }
     }
 
-    override func viewDidMoveToWindow() {
-        syncTimer()
-    }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); syncTimer() }
+    override func viewDidHide() { super.viewDidHide(); syncTimer() }
+    override func viewDidUnhide() { super.viewDidUnhide(); syncTimer() }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let p = track?.progress(at: Date()) else { return }
@@ -561,100 +800,155 @@ private final class MarqueeLabel: NSView {
     var textColor: NSColor = .white
     /// true = 暂停滚动（歌曲暂停时），位置冻结，恢复播放后继续
     var scrollPaused = false {
-        didSet {
-            syncTimer()
-        }
+        didSet { if oldValue != scrollPaused { syncTimer() } }
     }
 
-    /// 两轮滚动之间的空隙
-    private var gap: CGFloat = 28
+    private let gap: CGFloat = 28
     private var offset: CGFloat = 0
-    private var speed: CGFloat = 0.55
+    var scrollOffset: CGFloat { offset }
+    private var lastTick: TimeInterval = 0
+    private var finishAt: TimeInterval?
     private var singlePass = false
+    private var timer: Timer?
+    private var measuredSize: NSSize?
+    private var textSize: NSSize {
+        if let measuredSize { return measuredSize }
+        let size = (text as NSString).size(withAttributes: [.font: font])
+        measuredSize = size
+        return size
+    }
+    private var textWidth: CGFloat { textSize.width }
+
     func fitScroll(to seconds: Double?) {
         singlePass = true
-        let duration = max(0.5, (seconds ?? 4) - 0.35)
-        speed = min(5, max(0.55, (textWidth - bounds.width - offset) / (30 * duration)))
+        if let seconds {
+            // 保留少量尾部阅读时间。按真实时间推进，丢帧后仍能在换句前滚到结尾。
+            finishAt = ProcessInfo.processInfo.systemUptime + seconds - min(0.35, seconds * 0.12)
+        } else if finishAt == nil {
+            finishAt = ProcessInfo.processInfo.systemUptime + 4
+        }
+        syncTimer()
     }
-    private var timer: Timer?
 
-    var isScrolling: Bool { timer?.isValid == true }
+    private struct Fade {
+        let start: TimeInterval
+        let duration: TimeInterval
+        let text: String
+        let origin: NSPoint
+        let font: NSFont
+        let color: NSColor
+    }
+    private var fade: Fade?
+    var pulse = false {
+        didSet {
+            if pulse != oldValue { syncTimer(); needsDisplay = true }
+        }
+    }
+    var isPulsing: Bool { pulse && timer?.isValid == true }
+    var isFading: Bool { fade != nil && timer?.isValid == true }
+    private var scrolling: Bool { needsScroll && (!singlePass || offset < textWidth - bounds.width) }
+    var isScrolling: Bool { scrolling && timer?.isValid == true }
+    private var origin: NSPoint {
+        let x = centersText && !needsScroll ? max(bounds.minX, bounds.midX - textWidth / 2) : bounds.minX - offset
+        return NSPoint(x: x, y: bounds.midY - textSize.height / 2)
+    }
 
-    private var textWidth: CGFloat {
-        (text as NSString).size(withAttributes: [.font: font]).width
+    func beginFade(duration: TimeInterval) {
+        guard window != nil, !isHiddenOrHasHiddenAncestor else { return }
+        fade = Fade(start: ProcessInfo.processInfo.systemUptime, duration: duration, text: text,
+                    origin: origin, font: font, color: textColor)
+        syncTimer()
+    }
+
+    func endFade() {
+        guard fade != nil else { return }
+        fade = nil
+        needsDisplay = true
+        syncTimer()
     }
 
     func fits(_ text: String, font: NSFont) -> Bool {
         (text as NSString).size(withAttributes: [.font: font]).width <= bounds.width + 0.5
     }
 
-    private var needsScroll: Bool { !fits(text, font: font) }
+    private var needsScroll: Bool { textWidth > bounds.width + 0.5 }
 
     private func reset() {
+        measuredSize = nil
         offset = 0
+        finishAt = nil
         needsDisplay = true
         syncTimer()
     }
 
+    // 三种文本动效共用一个计时器。仅有间奏音符时以低帧率绘制。
     private func syncTimer() {
-        let complete = singlePass && offset >= textWidth - bounds.width
-        let shouldRun = !isHidden && !complete && needsScroll && window != nil && !text.isEmpty && !scrollPaused
-        if shouldRun, timer == nil {
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-                self?.tick()
-            }
-            if let timer {
-                RunLoop.main.add(timer, forMode: .common)
-            }
-        } else if !shouldRun, timer != nil {
+        let active = !isHiddenOrHasHiddenAncestor && window != nil && !text.isEmpty && !scrollPaused
+        let fps = !active ? 0 : ((scrolling || fade != nil) ? 30 : (pulse ? 10 : 0))
+        if fps == 0 {
             timer?.invalidate()
             timer = nil
+            return
         }
+        let interval = 1.0 / Double(fps)
+        guard timer?.timeInterval != interval else { return }
+        timer?.invalidate()
+        lastTick = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            self.tick()
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    @objc private func tick() {
-        guard !scrollPaused else { return }
-        let total = textWidth + gap
-        offset += speed
-        if singlePass && offset >= textWidth - bounds.width {
-            offset = max(0, textWidth - bounds.width)
-            timer?.invalidate()
-            timer = nil
-        } else if offset >= total { offset = 0 }
+    private func tick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = max(0, now - lastTick)
+        if scrolling {
+            if singlePass {
+                let end = max(0, textWidth - bounds.width)
+                let remaining = (finishAt ?? now) - lastTick
+                offset = elapsed >= remaining ? end : offset + (end - offset) * (elapsed / remaining)
+            } else {
+                offset = (offset + elapsed * 16.5).truncatingRemainder(dividingBy: textWidth + gap)
+            }
+        }
+        lastTick = now
+        if let fade, now - fade.start >= fade.duration { self.fade = nil }
+        if !scrolling && fade == nil { syncTimer() }
         needsDisplay = true
     }
 
-    override func viewDidMoveToWindow() {
-        syncTimer()
-    }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); syncTimer() }
+    override func viewDidHide() { super.viewDidHide(); syncTimer() }
+    override func viewDidUnhide() { super.viewDidUnhide(); syncTimer() }
 
     override func setFrameSize(_ newSize: NSSize) {
+        let changed = newSize != frame.size
         super.setFrameSize(newSize)
-        reset()
+        if changed { reset() }
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor]
         guard !text.isEmpty else { return }
-
-        if !needsScroll {
-            let size = (text as NSString).size(withAttributes: attrs)
-            let x = centersText ? max(bounds.minX, bounds.midX - size.width / 2) : bounds.minX
-            (text as NSString).draw(
-                at: NSPoint(x: x, y: bounds.midY - size.height / 2),
-                withAttributes: attrs
-            )
-            return
-        }
-
         NSGraphicsContext.current?.saveGraphicsState()
+        defer { NSGraphicsContext.current?.restoreGraphicsState() }
         NSBezierPath(rect: bounds).addClip()
-        let total = textWidth + gap
-        let y = bounds.midY - (text as NSString).size(withAttributes: attrs).height / 2
-        (text as NSString).draw(at: NSPoint(x: bounds.minX - offset, y: y), withAttributes: attrs)
-        if !singlePass {
-            (text as NSString).draw(at: NSPoint(x: bounds.minX - offset + total, y: y), withAttributes: attrs)
+        let now = ProcessInfo.processInfo.systemUptime
+        var alpha = 1.0
+        if let fade {
+            alpha = min(1, max(0, (now - fade.start) / fade.duration))
+            let oldColor = fade.color.withAlphaComponent(fade.color.alphaComponent * (1 - alpha))
+            (fade.text as NSString).draw(at: fade.origin, withAttributes: [.font: fade.font, .foregroundColor: oldColor])
         }
-        NSGraphicsContext.current?.restoreGraphicsState()
+        if isPulsing { alpha *= 0.72 + 0.28 * sin(now * .pi / 0.8) }
+        let color = alpha == 1 ? textColor : textColor.withAlphaComponent(textColor.alphaComponent * alpha)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        let point = origin
+        (text as NSString).draw(at: point, withAttributes: attrs)
+        if !singlePass && needsScroll {
+            (text as NSString).draw(at: NSPoint(x: point.x + textWidth + gap, y: point.y), withAttributes: attrs)
+        }
     }
 }

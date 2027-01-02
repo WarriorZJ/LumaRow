@@ -70,7 +70,18 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
 
     private let musicSlider = NSSlider()
     private let showLyricsSwitch = NSSwitch()
+    private let adaptiveLyricsWidthSwitch = NSSwitch()
     private let neteaseLyricsSwitch = NSSwitch()
+    private let autoCalibrateSwitch = NSSwitch()
+    private let lyricMotionSwitch = NSSwitch()
+    private let gamePowerSwitch = NSSwitch()
+    private let compactSlider = NSSlider()
+    private let compactValue = NSTextField(labelWithString: "")
+    private let offsetValue = NSTextField(labelWithString: "")
+    private let earlier = NSButton(title: "+", target: nil, action: nil)
+    private let later = NSButton(title: "−", target: nil, action: nil)
+    private let resetOffset = NSButton(title: "重置", target: nil, action: nil)
+    private let backupLabel = NSTextField(labelWithString: "")
     private let lyricsStatusLabel = NSTextField(labelWithString: "")
     private let musicWidthLabel = NSTextField(labelWithString: "")
     private let quotaUpdated = NSTextField(labelWithString: "")
@@ -88,11 +99,18 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
             name: NowPlayingStore.lyricsStatusChanged, object: nil)
     }
 
-    func show(quota: Bool = false) {
+    func prepareWindow(section: String? = nil) -> NSWindow {
         let win = window ?? makeWindow()
         window = win
         reloadFromSettings()
-        if quota { selectNav(2) }
+        if let section, let index = tabView.tabViewItems.firstIndex(where: { $0.identifier as? String == section }) {
+            selectNav(index)
+        }
+        return win
+    }
+
+    func show(quota: Bool = false) {
+        let win = prepareWindow(section: quota ? "quota" : nil)
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
         win.center()
@@ -105,7 +123,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
 
     private func makeWindow() -> NSWindow {
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 660, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 660, height: 536),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -114,7 +132,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         win.titlebarAppearsTransparent = true
         win.isReleasedWhenClosed = false
         win.delegate = self
-        win.minSize = NSSize(width: 620, height: 490)
+        win.minSize = NSSize(width: 620, height: 520)
 
         let root = NSView()
         root.translatesAutoresizingMaskIntoConstraints = false
@@ -136,7 +154,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         appTitle.translatesAutoresizingMaskIntoConstraints = false
         sidebar.addSubview(appTitle)
 
-        let navs: [(String, String)] = [("通用", "gearshape"), ("布局", "slider.horizontal.3"), ("额度", "gauge")]
+        let navs: [(String, String)] = [("通用", "gearshape"), ("布局", "slider.horizontal.3"), ("歌词", "text.quote"), ("额度", "gauge")]
         for (i, nav) in navs.enumerated() {
             let row = makeNavRow(title: nav.0, icon: nav.1, index: i)
             row.translatesAutoresizingMaskIntoConstraints = false
@@ -172,6 +190,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         tabView.translatesAutoresizingMaskIntoConstraints = false
         tabView.addTabViewItem(makeTab(id: "general", label: "通用", page: makeGeneralPage()))
         tabView.addTabViewItem(makeTab(id: "layout", label: "布局", page: makeLayoutPage()))
+        tabView.addTabViewItem(makeTab(id: "lyrics", label: "歌词", page: makeLyricsPage()))
         tabView.addTabViewItem(makeTab(id: "quota", label: "额度", page: makeQuotaPage()))
         root.addSubview(tabView)
 
@@ -316,7 +335,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
             row.setSelected(i == index, accent: accent)
         }
         tabView.selectTabViewItem(at: index)
-        if index == 2 { refreshQuota() }
+        if tabView.selectedTabViewItem?.identifier as? String == "quota" { refreshQuota() }
     }
 
     // MARK: - 页面构建（分组卡片）
@@ -511,11 +530,6 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         spacingValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         spacingValueLabel.textColor = .secondaryLabelColor
 
-        lyricsStatusLabel.font = .systemFont(ofSize: 11)
-        lyricsStatusLabel.textColor = .secondaryLabelColor
-        lyricsStatusLabel.lineBreakMode = .byTruncatingTail
-        showLyricsSwitch.setAccessibilityLabel("显示歌词")
-        neteaseLyricsSwitch.setAccessibilityLabel("网易云音乐备用匹配")
         artworkColorsSwitch.setAccessibilityLabel("进度背景跟随专辑封面配色")
         keepLitSwitch.setAccessibilityLabel("播放时保持触控栏亮屏")
         keepLitSwitch.toolTip = hasBrightnessControl
@@ -523,8 +537,6 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
             : "此系统版本不支持单独调节触控栏亮度。"
         let lightRow = makeRow(icon: "sun.max", title: "播放时保持触控栏亮屏", accessory: keepLitSwitch)
         let colorRow = makeRow(icon: "paintpalette", title: "进度背景跟随专辑封面配色", accessory: artworkColorsSwitch)
-        let fallbackRow = makeRow(icon: "music.note.list", title: "网易云音乐备用匹配", accessory: neteaseLyricsSwitch)
-        let lyricRow = makeRow(icon: "text.quote", title: "显示歌词", custom: lyricsStatusLabel, accessory: showLyricsSwitch)
         let stripCard = makeCard(rows: [
             (makeRow(icon: "hand.draw", title: "拖动边缘调整宽度，拖动色块调整位置"), 26),
             (layoutStrip, 44),
@@ -540,21 +552,82 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
             sectionLabel("尺寸"),
             makeCard(rows: [(musicRow, 36), (spacingRow, 36)]),
             sectionLabel("音乐"),
-            makeCard(rows: [(lightRow, 32), (colorRow, 32), (lyricRow, 32), (fallbackRow, 32)]),
-            sectionLabel("歌名和歌手将发给 LRCLIB。开启备用匹配后，未命中时也会发给网易云。")
+            makeCard(rows: [(lightRow, 34), (colorRow, 34)]),
+            sectionLabel("在侧边栏的「歌词」中调整无歌词时的宽度、时间偏移和动画。")
+        ])
+    }
+
+    private func makeLyricsPage() -> NSView {
+        for (control, name) in [(showLyricsSwitch, "显示歌词"), (adaptiveLyricsWidthSwitch, "歌词宽度自适应"),
+                                (neteaseLyricsSwitch, "网易云音乐备用匹配"), (autoCalibrateSwitch, "歌词自动校准"),
+                                (lyricMotionSwitch, "歌词切换动画"), (gamePowerSwitch, "游戏低功耗模式")] {
+            control.setAccessibilityLabel(name)
+        }
+        showLyricsSwitch.toolTip = "优先读取本地 LRC。匹配的歌词和酷狗歌名在本机缓存 30 天。"
+        adaptiveLyricsWidthSwitch.toolTip = "切歌时保持当前宽度，确认无歌词后才收窄。"
+        autoCalibrateSwitch.toolTip = "根据酷狗实时歌词修正同步时间。手动偏移在此基础上叠加。"
+        lyricMotionSwitch.toolTip = "控制换句淡入淡出、间奏音符和宽度过渡。遵循系统的减弱动态效果设置。"
+        gamePowerSwitch.toolTip = "前台窗口全屏时，背景光效从每秒 30 帧降至 12 帧。歌词独立计时。"
+        compactSlider.minValue = Double(Settings.compactWidthRange.lowerBound)
+        compactSlider.isContinuous = true
+        compactSlider.target = self
+        compactSlider.action = #selector(compactWidthChanged(_:))
+        compactSlider.setAccessibilityLabel("无歌词时宽度")
+        compactSlider.widthAnchor.constraint(greaterThanOrEqualToConstant: 142).isActive = true
+        for label in [compactValue, offsetValue] {
+            label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+            label.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        }
+        compactValue.alignment = .right
+        offsetValue.alignment = .center
+        for (button, step, label) in [(later, -1, "延后 0.1 秒"), (earlier, 1, "提前 0.1 秒"), (resetOffset, 0, "重置时间偏移")] {
+            button.tag = step
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+            button.setAccessibilityLabel(label)
+            button.toolTip = label
+            button.target = self
+            button.action = #selector(adjustOffset(_:))
+        }
+        let offset = NSStackView(views: [later, offsetValue, earlier, resetOffset])
+        offset.spacing = 4
+        for label in [lyricsStatusLabel, backupLabel] {
+            label.font = .systemFont(ofSize: 12, weight: .medium)
+            label.textColor = .secondaryLabelColor
+            label.lineBreakMode = .byTruncatingTail
+        }
+        return page([
+            sectionLabel("显示与动效"),
+            makeCard(rows: [
+                (makeRow(icon: "text.quote", title: "显示歌词", accessory: showLyricsSwitch), 32),
+                (makeRow(icon: "arrow.left.and.right", title: "歌词宽度自适应", accessory: adaptiveLyricsWidthSwitch), 32),
+                (makeRow(icon: "ruler", title: "无歌词时宽度", custom: compactSlider, accessory: compactValue), 32),
+                (makeRow(icon: "sparkles", title: "歌词切换动画", accessory: lyricMotionSwitch), 32),
+                (makeRow(icon: "gamecontroller", title: "游戏低功耗模式", custom: sectionLabel("全屏时降低背景帧率"), accessory: gamePowerSwitch), 32)
+            ]),
+            sectionLabel("匹配与同步"),
+            makeCard(rows: [
+                (makeRow(icon: "music.note.list", title: "网易云音乐备用匹配", accessory: neteaseLyricsSwitch), 32),
+                (makeRow(icon: "waveform", title: "歌词自动校准", accessory: autoCalibrateSwitch), 32),
+                (makeRow(icon: "clock", title: "歌词时间偏移", custom: sectionLabel("正值提前"), accessory: offset), 34)
+            ]),
+            sectionLabel("本地未命中时发送歌名和歌手至 LRCLIB。无结果时才查询已开启的备用源。"),
+            makeCard(rows: [
+                (makeRow(icon: "music.note", title: "当前歌词来源", accessory: lyricsStatusLabel), 30),
+                (makeRow(icon: "checkmark.circle", title: "同步歌词备用", accessory: backupLabel), 30)
+            ])
         ])
     }
 
     @objc private func refreshLyricsStatus() {
-        if !Settings.showNowPlaying {
-            lyricsStatusLabel.stringValue = "请先在「通用」开启音乐"
-        } else if !Settings.showLyrics {
-            lyricsStatusLabel.stringValue = ""
-        } else if !Settings.enabled {
-            lyricsStatusLabel.stringValue = "Dock 已隐藏"
-        } else {
-            lyricsStatusLabel.stringValue = NowPlayingStore.shared.lyricsStatus.rawValue
-        }
+        let store = NowPlayingStore.shared
+        let reason: String?
+        if !Settings.showNowPlaying { reason = "请先在「通用」开启音乐" }
+        else if !Settings.showLyrics { reason = "歌词已关闭" }
+        else if !Settings.enabled { reason = "Dock 已隐藏" }
+        else { reason = nil }
+        lyricsStatusLabel.stringValue = reason ?? store.lyricSource
+        backupLabel.stringValue = reason == nil ? store.backupStatus : "—"
     }
 
     private func makeQuotaPage() -> NSView {
@@ -633,7 +706,8 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
     private func wireToggles() {
         for sw in [enabledSwitch, runningOnlySwitch, hideFinderSwitch, showTrashSwitch,
                    showControlStripSwitch, showQuotaSwitch, quotaPageSwitch, showNowPlayingSwitch, showLyricsSwitch, neteaseLyricsSwitch,
-                   browserControlsSwitch, artworkColorsSwitch, keepLitSwitch, menuBarIconSwitch] {
+                   browserControlsSwitch, artworkColorsSwitch, keepLitSwitch, menuBarIconSwitch, adaptiveLyricsWidthSwitch,
+                   autoCalibrateSwitch, lyricMotionSwitch, gamePowerSwitch] {
             sw.target = self
             sw.action = #selector(toggleChanged(_:))
         }
@@ -651,6 +725,10 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         artworkColorsSwitch.tag = 11
         keepLitSwitch.tag = 12
         menuBarIconSwitch.tag = 13
+        adaptiveLyricsWidthSwitch.tag = 14
+        autoCalibrateSwitch.tag = 15
+        lyricMotionSwitch.tag = 16
+        gamePowerSwitch.tag = 17
     }
 
     private func wireLayoutControls() {
@@ -704,8 +782,16 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         updateQuotaDetails()
         showLyricsSwitch.state = Settings.showLyrics ? .on : .off
         showLyricsSwitch.isEnabled = Settings.showNowPlaying
+        adaptiveLyricsWidthSwitch.state = Settings.adaptiveLyricsWidth ? .on : .off
+        adaptiveLyricsWidthSwitch.isEnabled = Settings.showNowPlaying && Settings.showLyrics
         neteaseLyricsSwitch.state = Settings.neteaseLyrics ? .on : .off
         neteaseLyricsSwitch.isEnabled = Settings.showNowPlaying && Settings.showLyrics
+        autoCalibrateSwitch.state = Settings.autoCalibrateLyrics ? .on : .off
+        lyricMotionSwitch.state = Settings.animateLyrics ? .on : .off
+        gamePowerSwitch.state = Settings.gamePowerSaving ? .on : .off
+        autoCalibrateSwitch.isEnabled = Settings.showNowPlaying && Settings.showLyrics
+        lyricMotionSwitch.isEnabled = autoCalibrateSwitch.isEnabled
+        gamePowerSwitch.isEnabled = Settings.showNowPlaying
         refreshLyricsStatus()
         spacingSlider.doubleValue = Double(Settings.dockIconSpacing)
         refreshValueLabels()
@@ -717,8 +803,10 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
     private func refreshValueLabels() {
         let quota = Settings.showQuotaWidgets ? Settings.quotaWidgetWidth : 0
         let music = Settings.showNowPlaying ? Settings.nowPlayingWidgetWidth : 0
-        layoutValueLabel.stringValue = "额度 \(quota)pt · 音乐 \(music)pt · Dock \(Settings.dockViewportWidth)pt"
-        if Settings.showLyrics && Settings.showNowPlaying {
+        let withLyrics = Settings.showLyrics && Settings.showNowPlaying
+        let musicLabel = withLyrics && Settings.adaptiveLyricsWidth ? "音乐（有歌词）" : "音乐"
+        layoutValueLabel.stringValue = "额度 \(quota)pt · \(musicLabel) \(music)pt · Dock \(Settings.dockViewportWidth)pt"
+        if withLyrics && !Settings.adaptiveLyricsWidth {
             layoutValueLabel.stringValue += " · 歌词优先整句显示"
         }
         spacingValueLabel.stringValue = "\(Settings.dockIconSpacing)pt"
@@ -726,6 +814,15 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         musicSlider.maxValue = Double(Settings.musicWidthLimit)
         musicSlider.doubleValue = Double(Settings.nowPlayingWidgetWidth)
         musicWidthLabel.stringValue = "\(Settings.nowPlayingWidgetWidth)pt"
+        compactSlider.maxValue = max(compactSlider.minValue, Double(min(Settings.compactWidthRange.upperBound, Settings.nowPlayingWidgetWidth)))
+        compactSlider.doubleValue = min(compactSlider.maxValue, Double(Settings.compactMusicWidth))
+        compactSlider.isEnabled = withLyrics && Settings.adaptiveLyricsWidth
+        compactValue.stringValue = "\(Int(compactSlider.doubleValue)) pt"
+        let steps = Settings.lyricOffsetSteps
+        offsetValue.stringValue = steps == 0 ? "0.0 秒" : String(format: "%+.1f 秒", Double(steps) / 10)
+        earlier.isEnabled = withLyrics && steps < Settings.offsetRange.upperBound
+        later.isEnabled = withLyrics && steps > Settings.offsetRange.lowerBound
+        resetOffset.isEnabled = withLyrics && steps != 0
         layoutStrip.needsDisplay = true
         layoutStrip.window?.invalidateCursorRects(for: layoutStrip)
     }
@@ -743,6 +840,18 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
     @objc private func musicSliderChanged(_ sender: NSSlider) {
         applyWidgetWidth(key: "nowplaying", width: CGFloat(sender.doubleValue),
                          present: NSApp.currentEvent?.type != .leftMouseDragged)
+    }
+
+    @objc private func compactWidthChanged(_ sender: NSSlider) {
+        Settings.compactMusicWidth = Int(sender.doubleValue.rounded())
+        refreshValueLabels()
+        dock?.applyWidthsFromSettings(present: NSApp.currentEvent?.type != .leftMouseDragged)
+    }
+
+    @objc private func adjustOffset(_ sender: NSButton) {
+        Settings.lyricOffsetSteps = sender.tag == 0 ? 0 : Settings.lyricOffsetSteps + sender.tag
+        refreshValueLabels()
+        dock?.applyLyricSettings()
     }
 
     @objc private func spacingSliderChanged(_ sender: NSSlider) {
@@ -791,6 +900,18 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         case 13:
             Settings.showMenuBarIcon = sender.state == .on
             onMenuBarIconChanged?()
+        case 14:
+            Settings.adaptiveLyricsWidth = sender.state == .on
+            dock?.applyWidthsFromSettings(present: true)
+        case 15:
+            Settings.autoCalibrateLyrics = sender.state == .on
+            dock?.applyLyricSettings()
+        case 16:
+            Settings.animateLyrics = sender.state == .on
+            dock?.applyLyricSettings()
+        case 17:
+            Settings.gamePowerSaving = sender.state == .on
+            dock?.refreshMusicPresentation()
         default:
             break
         }
